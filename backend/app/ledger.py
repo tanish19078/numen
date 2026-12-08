@@ -9,12 +9,13 @@ from pathlib import Path
 from typing import Iterator
 from uuid import uuid4
 
-from .core import AgentAccount, AuditEvent, CartMandate, HoldRecord, IntentMandate, MasterVault, PasskeyChallenge, PaymentMandate, VirtualCard, create_intent_mandate, get_settings
+from .core import AgentAccount, AuditEvent, CartMandate, HoldRecord, IntentMandate, MasterVault, PasskeyChallenge, PaymentMandate, PolicyRule, VirtualCard, create_intent_mandate, get_settings
 
 DEFAULT_VAULT_ID, DEFAULT_VAULT_NAME, DEFAULT_VAULT_BALANCE = "vault_acme_01", "Acme AI Labs — Operating Vault", 1840000.0
 _GENESIS_HASH, _LOCAL = "0" * 64, threading.local()
 _PATH_CACHE: dict[str, str] = {}
 _NEXT_EXPIRY: dict[str, str] = {}
+_POLICY_CACHE: dict[str, list[PolicyRule]] = {}
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS master_vault (vault_id TEXT PRIMARY KEY, name TEXT NOT NULL, balance_inr REAL NOT NULL, currency TEXT NOT NULL DEFAULT 'INR');
@@ -29,6 +30,7 @@ CREATE TABLE IF NOT EXISTS ledger_entries (seq_id INTEGER PRIMARY KEY AUTOINCREM
 CREATE TABLE IF NOT EXISTS idempotency_keys (agent_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, response_json TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (agent_id, idempotency_key));
 CREATE TABLE IF NOT EXISTS card_holds (hold_id TEXT PRIMARY KEY, card_id TEXT UNIQUE NOT NULL, agent_id TEXT NOT NULL, amount_paise INTEGER NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, resolved_at TEXT);
 CREATE TABLE IF NOT EXISTS agent_keys (key_hash TEXT PRIMARY KEY, key_prefix TEXT NOT NULL, agent_id TEXT NOT NULL, label TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS policy_rules (rule_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, mode TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_holds_status ON card_holds(status, agent_id, expires_at);
 CREATE INDEX IF NOT EXISTS idx_spend_hist_agent_ts ON spend_history(agent_id, created_at);
 """
@@ -60,6 +62,7 @@ def get_conn(db_path: str | None = None) -> Iterator[sqlite3.Connection]:
         conn.executescript("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000; PRAGMA mmap_size=67108864; PRAGMA foreign_keys=ON;")
         conns[path] = conn
         _NEXT_EXPIRY.pop(path, None)
+        _POLICY_CACHE.pop(path, None)
     try:
         yield conn
         if conn.in_transaction: conn.commit()
@@ -98,9 +101,10 @@ def init_and_seed_db(db_path: str | None = None) -> None:
 
 def reset_demo_state(db_path: str | None = None) -> None:
     init_schema(db_path)
-    _NEXT_EXPIRY.pop(_resolve_path(db_path), None)
+    pk = _resolve_path(db_path)
+    _NEXT_EXPIRY.pop(pk, None); _POLICY_CACHE.pop(pk, None)
     with get_conn(db_path) as conn:
-        for t in ("audit_events", "ledger_entries", "idempotency_keys", "transactions", "spend_history", "passkey_challenges", "card_holds", "agent_keys", "virtual_cards", "mandates", "agent_accounts", "master_vault"):
+        for t in ("audit_events", "ledger_entries", "idempotency_keys", "transactions", "spend_history", "passkey_challenges", "card_holds", "agent_keys", "policy_rules", "virtual_cards", "mandates", "agent_accounts", "master_vault"):
             conn.execute(f"DELETE FROM {t}")
         _seed(conn)
 
@@ -370,3 +374,26 @@ def verify_agent_api_key(raw_key: str, db_path: str | None = None) -> dict | Non
     with get_conn(db_path) as conn:
         r = conn.execute("SELECT agent_id, label, key_prefix FROM agent_keys WHERE key_hash = ? AND revoked = 0", (kh,)).fetchone()
     return dict(r) if r else None
+
+def save_policy_rule(rule: PolicyRule, db_path: str | None = None) -> PolicyRule:
+    pk = _resolve_path(db_path)
+    with get_conn(db_path) as conn:
+        conn.execute("INSERT OR REPLACE INTO policy_rules VALUES (?, ?, ?, ?, ?)", (rule.rule_id, rule.agent_id, rule.mode, rule.model_dump_json(), datetime.now(timezone.utc).isoformat()))
+    _POLICY_CACHE.pop(pk, None)
+    return rule
+
+def list_policy_rules(agent_id: str | None = None, db_path: str | None = None) -> list[PolicyRule]:
+    pk = _resolve_path(db_path)
+    rules = _POLICY_CACHE.get(pk)
+    if rules is None:
+        with get_conn(db_path) as conn:
+            rules = [PolicyRule.model_validate_json(r["payload_json"]) for r in conn.execute("SELECT payload_json FROM policy_rules ORDER BY created_at ASC").fetchall()]
+        _POLICY_CACHE[pk] = rules
+    return [r for r in rules if r.agent_id in ("*", agent_id)] if agent_id else list(rules)
+
+def delete_policy_rule(rule_id: str, db_path: str | None = None) -> bool:
+    pk = _resolve_path(db_path)
+    with get_conn(db_path) as conn:
+        deleted = conn.execute("DELETE FROM policy_rules WHERE rule_id = ?", (rule_id,)).rowcount > 0
+    _POLICY_CACHE.pop(pk, None)
+    return deleted

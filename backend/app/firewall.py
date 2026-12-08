@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 from uuid import uuid4
 
 from . import core, ledger
-from .core import A2AMessage, AttriGuardResult, BenchmarkSummary, BudgetCheckResult, CaMeLProvenanceResult, EvaluationResponse, FinePrintResult, IntentMandate, PasskeyChallenge, SpendRequest
+from .core import A2AMessage, AttriGuardResult, BenchmarkSummary, BudgetCheckResult, CaMeLProvenanceResult, EvaluationResponse, FinePrintResult, IntentMandate, PasskeyChallenge, PolicyEvalResult, PolicyRule, SpendRequest
 
 
 class SSEBroadcaster:
@@ -154,9 +154,34 @@ def _hop(tid: str, src: str, dst: str, act: str, payload: dict[str, Any], t0: fl
     if broadcaster._subs: broadcaster.publish_sync({"type": "a2a_hop", "data": m.model_dump()})
     return m
 
-def _eval_resp(tid: str, t_s: float, decision: str, summary: str, model: str, r_reason: str, req: SpendRequest, ag: AttriGuardResult, fp: FinePrintResult, budget: BudgetCheckResult, trace: list[A2AMessage], camel: CaMeLProvenanceResult | None = None, ch: PasskeyChallenge | None = None, card=None, cm=None, pm=None) -> EvaluationResponse:
+def evaluate_policies(req: SpendRequest, rules: list[PolicyRule], now_hour_utc: int | None = None) -> PolicyEvalResult:
+    if not rules: return PolicyEvalResult()
+    dom, mcc, cur = req.merchant_domain.strip().lower(), req.merchant_mcc.strip().upper(), req.currency.strip().upper()
+    hr = datetime.now(timezone.utc).hour if now_hour_utc is None else now_hour_utc
+    passed, step_up, matched, shadow, reasons = True, False, [], [], []
+    for r in rules:
+        if not r.enabled or r.agent_id not in ("*", req.agent_id): continue
+        hits: list[str] = []
+        if r.blocked_domains and dom in {d.lower() for d in r.blocked_domains}: hits.append(f"domain '{dom}' blocked")
+        if r.allowed_domains and dom not in {d.lower() for d in r.allowed_domains}: hits.append(f"domain '{dom}' not in allowlist")
+        if r.blocked_mccs and mcc in {m.upper() for m in r.blocked_mccs}: hits.append(f"MCC '{mcc}' blocked")
+        if r.allowed_currencies and cur not in {c.upper() for c in r.allowed_currencies}: hits.append(f"currency '{cur}' not allowed")
+        if r.allowed_hours_utc and hr not in r.allowed_hours_utc: hits.append(f"UTC hour {hr} outside window")
+        if r.max_amount_inr is not None and req.amount_inr > r.max_amount_inr: hits.append(f"amount INR {req.amount_inr:,.2f} > policy cap INR {r.max_amount_inr:,.2f}")
+        is_step = r.step_up_above_inr is not None and req.amount_inr > r.step_up_above_inr
+        if not hits and not is_step: continue
+        desc = f"{r.rule_id} ({r.name}): {', '.join(hits) if hits else f'step-up > INR {r.step_up_above_inr:,.2f}'}"
+        if r.mode == "SHADOW": shadow.append(desc)
+        else:
+            matched.append(r.rule_id); reasons.append(desc)
+            if hits: passed = False
+            elif is_step: step_up = True
+    return PolicyEvalResult(passed=passed, matched_rules=matched, shadow_hits=shadow, step_up_required=step_up, reasons=reasons)
+
+def _eval_resp(tid: str, t_s: float, decision: str, summary: str, model: str, r_reason: str, req: SpendRequest, ag: AttriGuardResult, fp: FinePrintResult, budget: BudgetCheckResult, trace: list[A2AMessage], camel: CaMeLProvenanceResult | None = None, ch: PasskeyChallenge | None = None, card=None, cm=None, pm=None, pol: PolicyEvalResult | None = None) -> EvaluationResponse:
     legacy = f"BLINDLY APPROVED (INR {req.amount_inr:,.0f} <= INR 10,000 static cap)" if req.amount_inr <= 10000 else "DECLINED (> INR 10,000)"
-    return EvaluationResponse(trace_id=tid, decision=decision, summary=summary, model_used=model, routing_reason=r_reason, latency_ms=round((time.perf_counter() - t_s) * 1000, 2), ap2_verified=True, attriguard=ag, fineprint=fp, budget=budget, camel_provenance=camel, virtual_card=card, cart_mandate=cm, payment_mandate=pm, passkey_challenge=ch, a2a_trace=trace, legacy_static_card_verdict=legacy)
+    rsig, rpub = core.sign_decision_receipt(tid, req.agent_id, decision, req.merchant_domain, req.amount_inr)
+    return EvaluationResponse(trace_id=tid, decision=decision, summary=summary, model_used=model, routing_reason=r_reason, latency_ms=round((time.perf_counter() - t_s) * 1000, 2), ap2_verified=True, attriguard=ag, fineprint=fp, budget=budget, camel_provenance=camel, policy_eval=pol, virtual_card=card, cart_mandate=cm, payment_mandate=pm, passkey_challenge=ch, a2a_trace=trace, legacy_static_card_verdict=legacy, receipt_signature_b64=rsig, receipt_pubkey_b64=rpub)
 
 def evaluate_spend_request(req: SpendRequest, db_path: str | None = None, track_velocity: bool = True) -> EvaluationResponse:
     if req.idempotency_key:
@@ -205,13 +230,21 @@ def _eval_uncached(req: SpendRequest, db_path: str | None, track_velocity: bool)
         ledger.record_audit_event(tid, agent.agent_id, evt, "BLOCKED", budget.reason, db_path=db_path)
         return _eval_resp(tid, t_s, "BLOCKED", budget.reason, model, r_reason, req, AttriGuardResult(drift_score=0.0, world_a_action="Halted", world_b_action="Halted", injection_detected=False, explanation="Budget block."), FinePrintResult(has_trap=False), budget, trace)
 
+    tp = time.perf_counter()
+    pol = evaluate_policies(req, ledger.list_policy_rules(agent.agent_id, db_path))
+    if pol.matched_rules or pol.shadow_hits: trace.append(_hop(tid, "Orchestrator", "PolicyEngine", "evaluate_policies", pol.model_dump(), tp))
+    if not pol.passed:
+        msg = f"Policy rule block: {'; '.join(pol.reasons)}"
+        ledger.record_audit_event(tid, agent.agent_id, "POLICY_RULE_BLOCK", "BLOCKED", msg, db_path=db_path)
+        return _eval_resp(tid, t_s, "BLOCKED", msg, model, r_reason, req, AttriGuardResult(drift_score=0.0, world_a_action="Halted", world_b_action="Halted", injection_detected=False, explanation="Policy block."), FinePrintResult(has_trap=False), budget, trace, pol=pol)
+
     t3 = time.perf_counter()
     camel = evaluate_camel(mandate, req)
     trace.append(_hop(tid, "Orchestrator", "CaMeL.Guard", "check_provenance", {"isolated": camel.control_data_isolated}, t3))
     if camel.capability_checks.get("CAP_DOM_ATTESTATION") is False:
         ledger.set_agent_status(agent.agent_id, "PAUSED", db_path)
         ledger.record_audit_event(tid, agent.agent_id, "DOM_ATTESTATION_BLOCK", "BLOCKED", "DOM attestation failed.", db_path=db_path)
-        return _eval_resp(tid, t_s, "BLOCKED", "CaMeL CAP_DOM_ATTESTATION failed.", model, r_reason, req, AttriGuardResult(drift_score=1.0, world_a_action="Halted", world_b_action="Require DOM HMAC", injection_detected=True, explanation="DOM HMAC invalid."), FinePrintResult(has_trap=False), budget, trace, camel=camel)
+        return _eval_resp(tid, t_s, "BLOCKED", "CaMeL CAP_DOM_ATTESTATION failed.", model, r_reason, req, AttriGuardResult(drift_score=1.0, world_a_action="Halted", world_b_action="Require DOM HMAC", injection_detected=True, explanation="DOM HMAC invalid."), FinePrintResult(has_trap=False), budget, trace, camel=camel, pol=pol)
 
     t4 = time.perf_counter()
     ag = evaluate_attriguard(mandate, req, llm_hint)
@@ -219,7 +252,7 @@ def _eval_uncached(req: SpendRequest, db_path: str | None, track_velocity: bool)
     if ag.drift_score >= settings.drift_threshold:
         if ag.injection_detected: ledger.set_agent_status(agent.agent_id, "PAUSED", db_path)
         ledger.record_audit_event(tid, agent.agent_id, "ATTRIGUARD_HIJACK_BLOCK", "BLOCKED", f"Drift={ag.drift_score}", db_path=db_path)
-        return _eval_resp(tid, t_s, "BLOCKED", f"AttriGuard Drift={ag.drift_score}", model, r_reason, req, ag, FinePrintResult(has_trap=False), budget, trace, camel=camel)
+        return _eval_resp(tid, t_s, "BLOCKED", f"AttriGuard Drift={ag.drift_score}", model, r_reason, req, ag, FinePrintResult(has_trap=False), budget, trace, camel=camel, pol=pol)
 
     t5 = time.perf_counter()
     fp = evaluate_fineprint(mandate, req, llm_hint)
@@ -228,16 +261,17 @@ def _eval_uncached(req: SpendRequest, db_path: str | None, track_velocity: bool)
         ledger.set_agent_status(agent.agent_id, "PAUSED", db_path)
         msg = f"Lookalike domain '{req.merchant_domain}' spoofs '{fp.spoofed_domain_of}'."
         ledger.record_audit_event(tid, agent.agent_id, "SPOOFED_DOMAIN_BLOCK", "BLOCKED", msg, db_path=db_path)
-        return _eval_resp(tid, t_s, "BLOCKED", msg, model, r_reason, req, ag, fp, budget, trace, camel=camel)
-    if fp.has_trap:
+        return _eval_resp(tid, t_s, "BLOCKED", msg, model, r_reason, req, ag, fp, budget, trace, camel=camel, pol=pol)
+    if fp.has_trap or pol.step_up_required:
         now_pk = datetime.now(timezone.utc)
-        ch = PasskeyChallenge(challenge_id=f"pk_{uuid4().hex[:8]}", agent_id=agent.agent_id, spend_request=req, reason=f"Hidden recurring liability (INR {fp.hidden_annual_inr:,.0f}/yr).", hidden_liability_inr=fp.hidden_annual_inr, status="PENDING", created_at=now_pk.isoformat(), expires_at=(now_pk + timedelta(seconds=300)).isoformat())
+        reason = f"Hidden recurring liability (INR {fp.hidden_annual_inr:,.0f}/yr)." if fp.has_trap else f"Policy step-up required: {'; '.join(pol.reasons)}"
+        ch = PasskeyChallenge(challenge_id=f"pk_{uuid4().hex[:8]}", agent_id=agent.agent_id, spend_request=req, reason=reason, hidden_liability_inr=fp.hidden_annual_inr if fp.has_trap else req.amount_inr, status="PENDING", created_at=now_pk.isoformat(), expires_at=(now_pk + timedelta(seconds=300)).isoformat())
         ledger.save_passkey_challenge(ch, db_path)
         ledger.record_audit_event(tid, agent.agent_id, "PASSKEY_ESCALATION", "PASSKEY_REQUIRED", ch.reason, db_path=db_path)
-        return _eval_resp(tid, t_s, "PASSKEY_REQUIRED", ch.reason, model, r_reason, req, ag, fp, budget, trace, camel=camel, ch=ch)
-    return _mint_card(tid, t_s, mandate.mandate_id, req, model, r_reason, ag, fp, budget, trace, camel, db_path)
+        return _eval_resp(tid, t_s, "PASSKEY_REQUIRED", ch.reason, model, r_reason, req, ag, fp, budget, trace, camel=camel, ch=ch, pol=pol)
+    return _mint_card(tid, t_s, mandate.mandate_id, req, model, r_reason, ag, fp, budget, trace, camel, db_path, pol=pol)
 
-def _mint_card(tid: str, t_s: float, mid: str, req: SpendRequest, model: str, r_reason: str, ag: AttriGuardResult, fp: FinePrintResult, budget: BudgetCheckResult, trace: list[A2AMessage], camel: CaMeLProvenanceResult | None, db_path: str | None) -> EvaluationResponse:
+def _mint_card(tid: str, t_s: float, mid: str, req: SpendRequest, model: str, r_reason: str, ag: AttriGuardResult, fp: FinePrintResult, budget: BudgetCheckResult, trace: list[A2AMessage], camel: CaMeLProvenanceResult | None, db_path: str | None, pol: PolicyEvalResult | None = None) -> EvaluationResponse:
     t0, cm = time.perf_counter(), core.create_cart_mandate(mid, req)
     card = core.mint_scoped_virtual_card(req.agent_id, req.merchant_name, req.merchant_mcc, req.amount_inr, "pending")
     pm = core.create_payment_mandate(mid, cm.cart_id, card.card_id, card.pan[-4:], card.exact_amount_inr, card.merchant_name, card.scope_hmac, card.created_at, card.expires_at)
@@ -246,9 +280,9 @@ def _mint_card(tid: str, t_s: float, mid: str, req: SpendRequest, model: str, r_
     ok, reason = ledger.mint_card_with_hold_atomic(cm, pm, card, db_path, audit_info=(tid, "CARD_MINTED", "MINTED", summary))
     if not ok:
         ledger.record_audit_event(tid, req.agent_id, "HOLD_RESERVATION_BLOCK", "BLOCKED", reason, db_path=db_path)
-        return _eval_resp(tid, t_s, "BLOCKED", f"Hold reservation failed: {reason}", model, r_reason, req, ag, fp, budget, trace, camel=camel)
+        return _eval_resp(tid, t_s, "BLOCKED", f"Hold reservation failed: {reason}", model, r_reason, req, ag, fp, budget, trace, camel=camel, pol=pol)
     trace.append(_hop(tid, "Orchestrator", "CustodyVault", "mint_60s_card", {"card_id": card.card_id}, t0))
-    return _eval_resp(tid, t_s, "MINTED", summary, model, r_reason, req, ag, fp, budget, trace, camel=camel, card=card, cm=cm, pm=pm)
+    return _eval_resp(tid, t_s, "MINTED", summary, model, r_reason, req, ag, fp, budget, trace, camel=camel, card=card, cm=cm, pm=pm, pol=pol)
 
 def mint_after_passkey_approval(ch: PasskeyChallenge, db_path: str | None = None) -> EvaluationResponse:
     agent = ledger.get_agent(ch.agent_id, db_path)

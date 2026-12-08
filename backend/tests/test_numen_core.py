@@ -180,3 +180,21 @@ def test_layer_a_agent_auth_key_rotation_and_signed_passkey(temp_db, monkeypatch
         ch = ledger.get_passkey_challenge(exp_cid, temp_db).model_copy(update={"expires_at": "2000-01-01T00:00:00+00:00"})
         ledger.save_passkey_challenge(ch, temp_db)
         assert client.post(f"/api/passkeys/{exp_cid}/resolve", json={"action": "approve"}).status_code == 400
+
+
+def test_layer_c_policy_as_code_shadow_mode_and_signed_receipts(temp_db):
+    with TestClient(app) as client:
+        client.post("/api/policies", json={"rule_id": "sh_1", "agent_id": "agent-devops", "name": "Shadow > 2k", "mode": "SHADOW", "max_amount_inr": 2000.0})
+        r_sh = client.post("/api/spend/evaluate", json={"agent_id": "agent-devops", "merchant_name": "RunPod Cloud", "merchant_domain": "runpod.io", "merchant_mcc": "CLOUD", "amount_inr": 2500.0}).json()
+        assert r_sh["decision"] == "MINTED" and len(r_sh["policy_eval"]["shadow_hits"]) == 1
+        assert core.verify_decision_receipt(r_sh["trace_id"], "agent-devops", "MINTED", "runpod.io", 2500.0, r_sh["receipt_signature_b64"], r_sh["receipt_pubkey_b64"]) is True
+        assert core.verify_decision_receipt(r_sh["trace_id"], "agent-devops", "BLOCKED", "runpod.io", 2500.0, r_sh["receipt_signature_b64"], r_sh["receipt_pubkey_b64"]) is False
+
+        client.post("/api/policies", json={"rule_id": "enf_blk", "agent_id": "agent-devops", "name": "Block domain", "mode": "ENFORCE", "blocked_domains": ["blocked.io"]})
+        r_blk = client.post("/api/spend/evaluate", json={"agent_id": "agent-devops", "merchant_name": "BlockedCloud", "merchant_domain": "blocked.io", "merchant_mcc": "CLOUD", "amount_inr": 500.0}).json()
+        assert r_blk["decision"] == "BLOCKED" and "enf_blk" in r_blk["policy_eval"]["matched_rules"]
+
+        client.post("/api/policies", json={"rule_id": "enf_step", "agent_id": "agent-devops", "name": "Step-up > 4k", "mode": "ENFORCE", "step_up_above_inr": 4000.0})
+        r_pk = client.post("/api/spend/evaluate", json={"agent_id": "agent-devops", "merchant_name": "RunPod Cloud", "merchant_domain": "runpod.io", "merchant_mcc": "CLOUD", "amount_inr": 4500.0}).json()
+        assert r_pk["decision"] == "PASSKEY_REQUIRED" and r_pk["policy_eval"]["step_up_required"] is True
+        assert client.delete("/api/policies/enf_step").json()["deleted"] is True

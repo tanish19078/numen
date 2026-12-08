@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import core, firewall, ledger
-from .core import CartMandate, CreateIntentMandateRequest, IssueApiKeyRequest, MerchantChargeRequest, MerchantChargeResponse, PasskeyResolveRequest, PaymentMandate, SpendRequest, VoidCardResponse
+from .core import CartMandate, CreateIntentMandateRequest, IssueApiKeyRequest, MerchantChargeRequest, MerchantChargeResponse, PasskeyResolveRequest, PaymentMandate, PolicyRule, SpendRequest, VoidCardResponse
 
 MCP_TOOLS = [
     {"name": "request_scoped_card", "description": "Evaluate causal intent and mint 60s exact-rupee Visa PAN.", "inputSchema": {"type": "object", "properties": {"agent_id": {"type": "string"}, "merchant_name": {"type": "string"}, "merchant_domain": {"type": "string"}, "merchant_mcc": {"type": "string"}, "amount_inr": {"type": "number"}}, "required": ["agent_id", "merchant_name", "merchant_domain", "merchant_mcc", "amount_inr"]}},
@@ -54,7 +54,7 @@ def _enforce_auth(request: Request, target_agent_id: str | None = None) -> None:
 
 @app.get("/")
 def api_root() -> dict[str, Any]:
-    return {"service": "Numen — Layer-2 Agentic Spend Control & AP2 Backend", "version": "1.0.0", "docs": "/docs", "endpoints": {"a2a_card": "/.well-known/agent.json", "a2a_rpc": "/a2a", "mcp_rpc": "/mcp", "health": "/api/health", "evaluate": "/api/spend/evaluate", "void_card": "/api/cards/{card_id}/void", "holds": "/api/holds", "reap_holds": "/api/holds/reap", "auth_keys": "/api/auth/keys", "signing_keys": "/api/keys", "rotate_key": "/api/keys/rotate", "stripe_jit_webhook": "/api/webhooks/stripe-issuing", "ledger_entries": "/api/ledger/entries", "audit_verify_chain": "/api/audit/verify-chain"}}
+    return {"service": "Numen — Layer-2 Agentic Spend Control & AP2 Backend", "version": "1.0.0", "docs": "/docs", "endpoints": {"a2a_card": "/.well-known/agent.json", "a2a_rpc": "/a2a", "mcp_rpc": "/mcp", "health": "/api/health", "evaluate": "/api/spend/evaluate", "void_card": "/api/cards/{card_id}/void", "holds": "/api/holds", "reap_holds": "/api/holds/reap", "policies": "/api/policies", "auth_keys": "/api/auth/keys", "signing_keys": "/api/keys", "rotate_key": "/api/keys/rotate", "stripe_jit_webhook": "/api/webhooks/stripe-issuing", "ledger_entries": "/api/ledger/entries", "audit_verify_chain": "/api/audit/verify-chain"}}
 
 @app.get("/.well-known/agent.json")
 def agent_card() -> dict[str, Any]:
@@ -113,6 +113,17 @@ def get_keys() -> dict[str, Any]: return {"keys": core.list_signing_keys()}
 
 @app.post("/api/keys/rotate")
 def rotate_key() -> dict[str, Any]: return core.rotate_signing_key()
+
+@app.post("/api/policies")
+def upsert_policy(rule: PolicyRule) -> dict[str, Any]: return {"rule": ledger.save_policy_rule(rule).model_dump()}
+
+@app.get("/api/policies")
+def get_policies(agent_id: str | None = None) -> dict[str, Any]: return {"rules": [r.model_dump() for r in ledger.list_policy_rules(agent_id)]}
+
+@app.delete("/api/policies/{rule_id}")
+def remove_policy(rule_id: str) -> dict[str, Any]:
+    if not ledger.delete_policy_rule(rule_id): raise HTTPException(404, f"Policy '{rule_id}' not found")
+    return {"deleted": True, "rule_id": rule_id}
 
 @app.post("/api/spend/evaluate")
 def evaluate_spend(request: Request, req: SpendRequest) -> dict[str, Any]:

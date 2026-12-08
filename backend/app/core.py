@@ -108,6 +108,18 @@ class CaMeLProvenanceResult(BaseModel):
     capability_checks: dict[str, bool] = Field(default_factory=dict)
     violations: list[str] = Field(default_factory=list); control_data_isolated: bool = True
 
+class PolicyRule(BaseModel):
+    rule_id: str; agent_id: str = "*"; name: str; mode: Literal["ENFORCE", "SHADOW"] = "ENFORCE"; enabled: bool = True
+    blocked_domains: list[str] = Field(default_factory=list); allowed_domains: list[str] = Field(default_factory=list)
+    blocked_mccs: list[str] = Field(default_factory=list); max_amount_inr: float | None = None
+    step_up_above_inr: float | None = None; allowed_currencies: list[str] = Field(default_factory=list)
+    allowed_hours_utc: list[int] = Field(default_factory=list)
+
+class PolicyEvalResult(BaseModel):
+    passed: bool = True; matched_rules: list[str] = Field(default_factory=list)
+    shadow_hits: list[str] = Field(default_factory=list); step_up_required: bool = False
+    reasons: list[str] = Field(default_factory=list)
+
 class VirtualCard(BaseModel):
     card_id: str; agent_id: str; pan: str; pan_masked: str; cvv: str; exp_month: str; exp_year: str
     merchant_name: str; merchant_mcc: str; exact_amount_inr: float; status: CardStatus
@@ -126,9 +138,10 @@ class EvaluationResponse(BaseModel):
     trace_id: str; decision: DecisionKind; summary: str; model_used: str; routing_reason: str
     latency_ms: float; ap2_verified: bool; attriguard: AttriGuardResult; fineprint: FinePrintResult
     budget: BudgetCheckResult; camel_provenance: CaMeLProvenanceResult | None = None
-    virtual_card: VirtualCard | None = None; cart_mandate: CartMandate | None = None
-    payment_mandate: PaymentMandate | None = None; passkey_challenge: PasskeyChallenge | None = None
-    a2a_trace: list[A2AMessage] = Field(default_factory=list); legacy_static_card_verdict: str
+    policy_eval: PolicyEvalResult | None = None; virtual_card: VirtualCard | None = None
+    cart_mandate: CartMandate | None = None; payment_mandate: PaymentMandate | None = None
+    passkey_challenge: PasskeyChallenge | None = None; a2a_trace: list[A2AMessage] = Field(default_factory=list)
+    legacy_static_card_verdict: str; receipt_signature_b64: str | None = None; receipt_pubkey_b64: str | None = None
 
 class MerchantChargeRequest(BaseModel):
     merchant_name: str; merchant_mcc: str; amount_inr: float = Field(gt=0)
@@ -229,6 +242,16 @@ def sign_passkey_approval(challenge_id: str, action: str, private_key: Ed25519Pr
 def verify_passkey_approval(challenge_id: str, action: str, sig_b64: str, pub_b64: str) -> bool:
     if not sig_b64 or not pub_b64: return False
     return _verify_ed25519_cached(f"passkey|{challenge_id}|{action}".encode("utf-8"), sig_b64, pub_b64)
+
+def sign_decision_receipt(trace_id: str, agent_id: str, decision: str, merchant_domain: str, amount_inr: float) -> tuple[str, str]:
+    be = get_default_signer()
+    raw = f"receipt|{trace_id}|{agent_id}|{decision}|{merchant_domain.strip().lower()}|{int(round(amount_inr * 100))}".encode("utf-8")
+    return base64.b64encode(be.sign(raw)).decode("ascii"), be.public_key_b64()
+
+def verify_decision_receipt(trace_id: str, agent_id: str, decision: str, merchant_domain: str, amount_inr: float, sig_b64: str, pub_b64: str) -> bool:
+    if not sig_b64 or not pub_b64: return False
+    raw = f"receipt|{trace_id}|{agent_id}|{decision}|{merchant_domain.strip().lower()}|{int(round(amount_inr * 100))}".encode("utf-8")
+    return _verify_ed25519_cached(raw, sig_b64, pub_b64)
 
 def canonical_json(payload: dict[str, Any]) -> bytes:
     return json.dumps({k: v for k, v in payload.items() if k not in _SIG_FIELDS}, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
