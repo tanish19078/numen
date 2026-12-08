@@ -1,12 +1,16 @@
 # Numen Architecture
 
-> **Layer-2 Issuer Control Plane & Pre-Authorization Spend Firewall for AI Agents**
+> **Full-Stack Agentic Payment Control Plane & Pre-Authorization Spend Firewall (4 Core Modules)**
 
-## 1. Compact High-Speed Backend Layout
-1. **`backend/app/core.py`** — `@lru_cache` config, Pydantic schemas, `SignerBackend` (`LocalEd25519Signer`), AP2 3-link chain verification + expiry, Luhn PAN minting, HMAC scope locks, `tolerance_bps` JIT checks & Stripe HMAC verification.
-2. **`backend/app/ledger.py`** — Thread-local pooled `SQLite WAL` (`synchronous=NORMAL; temp_store=MEMORY`), two-phase hold accounting (`HOLD -> CAPTURE / RELEASE / EXPIRE`) via `card_holds` + auto-reaping, `BEGIN IMMEDIATE` atomic compare-and-swap settlement, balanced integer-paise double-entry `ledger_entries`, 60s/300s sliding-window velocity tracking, `idempotency_keys`, and SHA-256 hash-chained `audit_events`.
-3. **`backend/app/firewall.py`** — SSE broadcaster, Gemini Flash/Pro smart router, reservation-aware `BudgetController` (`3x/60s` loop breaker + 5-minute split-payment anti-structuring engine), DeepMind `CaMeL` capability isolation + `CAP_DOM_ATTESTATION`, `AttriGuard` counterfactual firewall (NFKC/HTML-entity/zero-width normalization), `FinePrintAuditor` (punycode `xn--`, homoglyph Levenshtein, annual + monthly traps) & 240-scenario benchmark suite.
-4. **`backend/app/main.py`** — FastAPI REST endpoints (including `/api/cards/{id}/void`, `/api/holds`, `/api/holds/reap`), SSE `/api/stream`, `POST /mcp`, `GET /.well-known/agent.json`, `POST /a2a` (`tasks/send` arbitrage) & `POST /api/webhooks/stripe-issuing`.
+## 1. Layered Control Plane Architecture
+| Layer | Capabilities | Primary Module |
+|---|---|---|
+| **L0 — Protocol Ingress** | REST API, SSE `/api/stream`, MCP JSON-RPC 2.0 (`/mcp`), A2A (`/.well-known/agent.json`, `/a2a` vendor arbitrage), Stripe JIT webhook | `backend/app/main.py` |
+| **L1 — Identity, Auth & Crypto Trust (Layer A)** | Scoped per-agent API keys (`X-Agent-Key` / Bearer), Ed25519 `KeyRegistry` live key rotation, AP2 3-link mandate chains (`Intent` → `Cart` → `Payment`), signed human Passkeys + TTL expiry, LRU-cached Ed25519 verification | `backend/app/core.py`, `backend/app/main.py` |
+| **L2 — Velocity, Holds & Anti-Structuring (Layer B)** | Reservation-aware `BudgetController`, `3x/60s` exact retry-loop breaker, 5-minute split-payment / smurfing anti-structuring detector, atomic `HOLD → CAPTURE / RELEASE / EXPIRE` accounting | `backend/app/ledger.py`, `backend/app/firewall.py` |
+| **L3 — Policy-as-Code & Causal Firewall (Layer C)** | Declarative `ENFORCE` / `SHADOW` policy rules (domain/MCC/currency/hour/cap/step-up), DeepMind `CaMeL` + `CAP_DOM_ATTESTATION`, `AttriGuard` (NFKC/HTML/zero-width), `FinePrint` (punycode/homoglyph/recurring traps), Gemini Flash/Pro router, Ed25519 signed decision receipts | `backend/app/firewall.py`, `backend/app/core.py` |
+| **L4 — Multi-Rail Execution & Lifecycle (Layer D)** | Scoped 60s instruments across `CARD_JIT` (Luhn + HMAC + Stripe JIT), `X402_USDC` (signed exact-USDC header), and `UPI_INTENT` (`upi://pay` HMAC lock), plus partial capture (`allow_partial`), void, and atomic refunds | `backend/app/core.py`, `backend/app/ledger.py` |
+| **L5 — Ledger, Reconciliation & Proofs (Layer E)** | Thread-local pooled SQLite WAL (`mmap` + `cache_size`), single-tx hold+audit commits, integer-paise double-entry ledger, 3-way vault-ledger-escrow reconciliation, ring-buffer p50/p95/p99 telemetry, and offline-verifiable Ed25519 compliance bundles | `backend/app/ledger.py`, `backend/app/firewall.py` |
 
-## 2. Core Data Flow
-`Edge Agent (MCP / A2A)` → `Ed25519 + Expiry Check` → `Smart Router (Flash vs Pro)` → `Reservation-Aware Budget/Loop + Anti-Structuring + CaMeL + AttriGuard + FinePrint Quorum` → `Atomic 60s Card Mint + Double-Entry HOLD` → `CAPTURE (CAS Settle + PAN Shred) | RELEASE (Void) | EXPIRE (Auto-Reap)`.
+## 2. Execution Flow
+`Edge Agent (MCP / A2A / REST + Scoped Key)` → `Ed25519 Mandate + Expiry Check` → `Reservation-Aware Budget + Anti-Structuring` → `Policy-as-Code (ENFORCE/SHADOW)` → `CaMeL + AttriGuard + FinePrint Quorum` → `Single-TX Atomic Mint (CARD_JIT / X402_USDC / UPI_INTENT) + Double-Entry HOLD + Audit Hash` → `CAPTURE / PARTIAL CAPTURE / VOID / EXPIRE / REFUND` → `3-Way Reconciliation + Signed Compliance Proof`.

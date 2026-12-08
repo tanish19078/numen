@@ -1,13 +1,13 @@
-# Numen — High-Speed Layer-2 Agentic Spend Control Backend
+# Numen — High-Speed Agentic Payment Control Plane
 
-> Pre-authorization causal firewall (`CaMeL` + `AttriGuard` + FinePrint + Punycode) and single-use AP2 virtual card issuer compacted into 4 core modules.
+> Pre-authorization causal firewall (`CaMeL` + `AttriGuard` + FinePrint + Anti-Structuring + Policy-as-Code), two-phase double-entry hold ledger, multi-rail execution (`CARD_JIT`, `X402_USDC`, `UPI_INTENT`), and 3-way reconciliation compacted into 4 core modules.
 
 ## Structure
-- `backend/app/core.py` — Cached config, Pydantic v2 schemas, `Ed25519` AP2 chains, Luhn/HMAC card JIT & Stripe signature verification.
-- `backend/app/ledger.py` — Thread-local pooled `SQLite WAL`, atomic CAS settlement, double-entry paise ledger, idempotency & hash-chained audits.
-- `backend/app/firewall.py` — Consensus quorum (`Budget`, `CaMeL`, `AttriGuard`, `FinePrint`), Gemini Smart Router, SSE & 240-case suite.
-- `backend/app/main.py` — FastAPI REST, MCP (`/mcp`), A2A (`/.well-known/agent.json`, `/a2a`) & Stripe JIT (`/api/webhooks/stripe-issuing`).
-- `docs/ARCHITECTURE.md` — System architecture specification.
+- `backend/app/core.py` — Cached config, Pydantic v2 schemas, `KeyRegistry` rotation, Ed25519 AP2 chains, signed Passkeys & decision receipts, Luhn/HMAC/x402/UPI instruments & Stripe JIT HMAC.
+- `backend/app/ledger.py` — Zero-syscall thread-local SQLite WAL pool, two-phase `card_holds` (`HOLD/CAPTURE/RELEASE/EXPIRE`), partial capture & refunds, 3-way reconciliation, compliance proofs & hash-chained audits.
+- `backend/app/firewall.py` — Microsecond-cached quorum (`Budget`, `Anti-Structuring`, `PolicyEngine`, `CaMeL`, `AttriGuard`, `FinePrint`), Gemini Smart Router, ring-buffer telemetry & 240-case suite.
+- `backend/app/main.py` — FastAPI REST, scoped agent auth, SSE (`/api/stream`), MCP (`/mcp`), A2A (`/.well-known/agent.json`, `/a2a`) & Stripe JIT (`/api/webhooks/stripe-issuing`).
+- `docs/ARCHITECTURE.md` — Full 6-layer control-plane specification.
 
 ## Quickstart & Verify
 ```powershell
