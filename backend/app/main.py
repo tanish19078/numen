@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import core, firewall, ledger
-from .core import CartMandate, CreateIntentMandateRequest, IssueApiKeyRequest, MerchantChargeRequest, MerchantChargeResponse, PasskeyResolveRequest, PaymentMandate, PolicyRule, SpendRequest, VoidCardResponse
+from .core import CartMandate, CreateIntentMandateRequest, IssueApiKeyRequest, MerchantChargeRequest, MerchantChargeResponse, PasskeyResolveRequest, PaymentMandate, PolicyRule, RefundRequest, RefundResponse, SpendRequest, VoidCardResponse
 
 MCP_TOOLS = [
     {"name": "request_scoped_card", "description": "Evaluate causal intent and mint 60s exact-rupee Visa PAN.", "inputSchema": {"type": "object", "properties": {"agent_id": {"type": "string"}, "merchant_name": {"type": "string"}, "merchant_domain": {"type": "string"}, "merchant_mcc": {"type": "string"}, "amount_inr": {"type": "number"}}, "required": ["agent_id", "merchant_name", "merchant_domain", "merchant_mcc", "amount_inr"]}},
@@ -30,10 +30,10 @@ app = FastAPI(title="Numen — Layer-2 Agentic Spend Control & AP2 Backend", ver
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
 
-def _settle_and_record(card_id: str, merchant_name: str, merchant_mcc: str, amount_inr: float, db_path: str | None = None, tolerance_bps: int = 0) -> tuple[bool, str, str, str, float, str]:
+def _settle_and_record(card_id: str, merchant_name: str, merchant_mcc: str, amount_inr: float, db_path: str | None = None, tolerance_bps: int = 0, allow_partial: bool = False) -> tuple[bool, str, str, str, float, str]:
     card = ledger.get_virtual_card(card_id, db_path)
     if not card: raise ValueError(f"Virtual card '{card_id}' not found")
-    ok, code, msg, updated = core.validate_and_settle_charge(card, merchant_name, merchant_mcc, amount_inr, tolerance_bps=tolerance_bps)
+    ok, code, msg, updated = core.validate_and_settle_charge(card, merchant_name, merchant_mcc, amount_inr, tolerance_bps=tolerance_bps, allow_partial=allow_partial)
     if ok:
         settled_ok, cas_code, vault = ledger.settle_card_atomic(updated, amount_inr, db_path)
         if not settled_ok or vault is None: ok, code, msg, bal = False, cas_code, "Concurrent settlement conflict or insufficient vault funds.", ledger.get_vault(db_path).balance_inr
@@ -54,7 +54,7 @@ def _enforce_auth(request: Request, target_agent_id: str | None = None) -> None:
 
 @app.get("/")
 def api_root() -> dict[str, Any]:
-    return {"service": "Numen — Layer-2 Agentic Spend Control & AP2 Backend", "version": "1.0.0", "docs": "/docs", "endpoints": {"a2a_card": "/.well-known/agent.json", "a2a_rpc": "/a2a", "mcp_rpc": "/mcp", "health": "/api/health", "evaluate": "/api/spend/evaluate", "void_card": "/api/cards/{card_id}/void", "holds": "/api/holds", "reap_holds": "/api/holds/reap", "policies": "/api/policies", "auth_keys": "/api/auth/keys", "signing_keys": "/api/keys", "rotate_key": "/api/keys/rotate", "stripe_jit_webhook": "/api/webhooks/stripe-issuing", "ledger_entries": "/api/ledger/entries", "audit_verify_chain": "/api/audit/verify-chain"}}
+    return {"service": "Numen — Layer-2 Agentic Spend Control & AP2 Backend", "version": "1.0.0", "docs": "/docs", "endpoints": {"a2a_card": "/.well-known/agent.json", "a2a_rpc": "/a2a", "mcp_rpc": "/mcp", "health": "/api/health", "evaluate": "/api/spend/evaluate", "void_card": "/api/cards/{card_id}/void", "refund_card": "/api/cards/{card_id}/refund", "holds": "/api/holds", "reap_holds": "/api/holds/reap", "policies": "/api/policies", "auth_keys": "/api/auth/keys", "signing_keys": "/api/keys", "rotate_key": "/api/keys/rotate", "stripe_jit_webhook": "/api/webhooks/stripe-issuing", "ledger_entries": "/api/ledger/entries", "audit_verify_chain": "/api/audit/verify-chain"}}
 
 @app.get("/.well-known/agent.json")
 def agent_card() -> dict[str, Any]:
@@ -133,10 +133,17 @@ def evaluate_spend(request: Request, req: SpendRequest) -> dict[str, Any]:
 
 @app.post("/api/cards/{card_id}/charge", response_model=MerchantChargeResponse)
 def charge_card(card_id: str, req: MerchantChargeRequest) -> MerchantChargeResponse:
-    try: ok, code, msg, status, bal, aid = _settle_and_record(card_id, req.merchant_name, req.merchant_mcc, req.amount_inr)
+    try: ok, code, msg, status, bal, aid = _settle_and_record(card_id, req.merchant_name, req.merchant_mcc, req.amount_inr, allow_partial=req.allow_partial)
     except ValueError as e: raise HTTPException(404, str(e)) from e
     ledger.record_audit_event(f"charge_{card_id}", aid, "MERCHANT_CHARGE", "SETTLED" if ok else "DECLINED", f"[{code}] {msg}")
     return MerchantChargeResponse(approved=ok, reason_code=code, message=msg, card_status=status, vault_balance_inr=bal)
+
+@app.post("/api/cards/{card_id}/refund", response_model=RefundResponse)
+def refund_card(card_id: str, req: RefundRequest) -> RefundResponse:
+    try: ok, rid, ref_amt, tot_ref, bal, msg, aid = ledger.refund_settled_card_atomic(card_id, req.amount_inr, req.reason)
+    except ValueError as e: raise HTTPException(404, str(e)) from e
+    if ok: ledger.record_audit_event(f"refund_{card_id}", aid, "MERCHANT_REFUND", "REFUNDED", msg)
+    return RefundResponse(refunded=ok, refund_id=rid, card_id=card_id, refunded_inr=ref_amt, total_refunded_inr=tot_ref, vault_balance_inr=bal, message=msg)
 
 @app.post("/api/cards/{card_id}/void", response_model=VoidCardResponse)
 def void_card(card_id: str, request: Request) -> VoidCardResponse:

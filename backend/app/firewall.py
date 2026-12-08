@@ -178,10 +178,10 @@ def evaluate_policies(req: SpendRequest, rules: list[PolicyRule], now_hour_utc: 
             elif is_step: step_up = True
     return PolicyEvalResult(passed=passed, matched_rules=matched, shadow_hits=shadow, step_up_required=step_up, reasons=reasons)
 
-def _eval_resp(tid: str, t_s: float, decision: str, summary: str, model: str, r_reason: str, req: SpendRequest, ag: AttriGuardResult, fp: FinePrintResult, budget: BudgetCheckResult, trace: list[A2AMessage], camel: CaMeLProvenanceResult | None = None, ch: PasskeyChallenge | None = None, card=None, cm=None, pm=None, pol: PolicyEvalResult | None = None) -> EvaluationResponse:
+def _eval_resp(tid: str, t_s: float, decision: str, summary: str, model: str, r_reason: str, req: SpendRequest, ag: AttriGuardResult, fp: FinePrintResult, budget: BudgetCheckResult, trace: list[A2AMessage], camel: CaMeLProvenanceResult | None = None, ch: PasskeyChallenge | None = None, card=None, cm=None, pm=None, pol: PolicyEvalResult | None = None, rail_inst=None) -> EvaluationResponse:
     legacy = f"BLINDLY APPROVED (INR {req.amount_inr:,.0f} <= INR 10,000 static cap)" if req.amount_inr <= 10000 else "DECLINED (> INR 10,000)"
     rsig, rpub = core.sign_decision_receipt(tid, req.agent_id, decision, req.merchant_domain, req.amount_inr)
-    return EvaluationResponse(trace_id=tid, decision=decision, summary=summary, model_used=model, routing_reason=r_reason, latency_ms=round((time.perf_counter() - t_s) * 1000, 2), ap2_verified=True, attriguard=ag, fineprint=fp, budget=budget, camel_provenance=camel, policy_eval=pol, virtual_card=card, cart_mandate=cm, payment_mandate=pm, passkey_challenge=ch, a2a_trace=trace, legacy_static_card_verdict=legacy, receipt_signature_b64=rsig, receipt_pubkey_b64=rpub)
+    return EvaluationResponse(trace_id=tid, decision=decision, summary=summary, model_used=model, routing_reason=r_reason, latency_ms=round((time.perf_counter() - t_s) * 1000, 2), ap2_verified=True, attriguard=ag, fineprint=fp, budget=budget, camel_provenance=camel, policy_eval=pol, virtual_card=card, rail_instrument=rail_inst, cart_mandate=cm, payment_mandate=pm, passkey_challenge=ch, a2a_trace=trace, legacy_static_card_verdict=legacy, receipt_signature_b64=rsig, receipt_pubkey_b64=rpub)
 
 def evaluate_spend_request(req: SpendRequest, db_path: str | None = None, track_velocity: bool = True) -> EvaluationResponse:
     if req.idempotency_key:
@@ -281,8 +281,9 @@ def _mint_card(tid: str, t_s: float, mid: str, req: SpendRequest, model: str, r_
     if not ok:
         ledger.record_audit_event(tid, req.agent_id, "HOLD_RESERVATION_BLOCK", "BLOCKED", reason, db_path=db_path)
         return _eval_resp(tid, t_s, "BLOCKED", f"Hold reservation failed: {reason}", model, r_reason, req, ag, fp, budget, trace, camel=camel, pol=pol)
-    trace.append(_hop(tid, "Orchestrator", "CustodyVault", "mint_60s_card", {"card_id": card.card_id}, t0))
-    return _eval_resp(tid, t_s, "MINTED", summary, model, r_reason, req, ag, fp, budget, trace, camel=camel, card=card, cm=cm, pm=pm, pol=pol)
+    inst = core.build_rail_instrument(req.rail, card, req.merchant_domain)
+    trace.append(_hop(tid, "Orchestrator", "CustodyVault", "mint_60s_card", {"card_id": card.card_id, "rail": req.rail}, t0))
+    return _eval_resp(tid, t_s, "MINTED", summary, model, r_reason, req, ag, fp, budget, trace, camel=camel, card=card, cm=cm, pm=pm, pol=pol, rail_inst=inst)
 
 def mint_after_passkey_approval(ch: PasskeyChallenge, db_path: str | None = None) -> EvaluationResponse:
     agent = ledger.get_agent(ch.agent_id, db_path)

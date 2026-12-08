@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (agent_id TEXT NOT NULL, idempotency
 CREATE TABLE IF NOT EXISTS card_holds (hold_id TEXT PRIMARY KEY, card_id TEXT UNIQUE NOT NULL, agent_id TEXT NOT NULL, amount_paise INTEGER NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, resolved_at TEXT);
 CREATE TABLE IF NOT EXISTS agent_keys (key_hash TEXT PRIMARY KEY, key_prefix TEXT NOT NULL, agent_id TEXT NOT NULL, label TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS policy_rules (rule_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, mode TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS refunds (refund_id TEXT PRIMARY KEY, card_id TEXT NOT NULL, agent_id TEXT NOT NULL, amount_paise INTEGER NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_holds_status ON card_holds(status, agent_id, expires_at);
 CREATE INDEX IF NOT EXISTS idx_spend_hist_agent_ts ON spend_history(agent_id, created_at);
 """
@@ -104,7 +105,7 @@ def reset_demo_state(db_path: str | None = None) -> None:
     pk = _resolve_path(db_path)
     _NEXT_EXPIRY.pop(pk, None); _POLICY_CACHE.pop(pk, None)
     with get_conn(db_path) as conn:
-        for t in ("audit_events", "ledger_entries", "idempotency_keys", "transactions", "spend_history", "passkey_challenges", "card_holds", "agent_keys", "policy_rules", "virtual_cards", "mandates", "agent_accounts", "master_vault"):
+        for t in ("audit_events", "ledger_entries", "idempotency_keys", "refunds", "transactions", "spend_history", "passkey_challenges", "card_holds", "agent_keys", "policy_rules", "virtual_cards", "mandates", "agent_accounts", "master_vault"):
             conn.execute(f"DELETE FROM {t}")
         _seed(conn)
 
@@ -397,3 +398,24 @@ def delete_policy_rule(rule_id: str, db_path: str | None = None) -> bool:
         deleted = conn.execute("DELETE FROM policy_rules WHERE rule_id = ?", (rule_id,)).rowcount > 0
     _POLICY_CACHE.pop(pk, None)
     return deleted
+
+def refund_settled_card_atomic(card_id: str, amount_inr: float, reason: str = "merchant_refund", db_path: str | None = None) -> tuple[bool, str, float, float, float, str, str]:
+    ts, ref_amt = datetime.now(timezone.utc).isoformat(), round(float(amount_inr), 2)
+    ref_p = int(round(ref_amt * 100))
+    with get_conn(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        tx = conn.execute("SELECT agent_id, merchant_name, amount_inr FROM transactions WHERE card_id = ? LIMIT 1", (card_id,)).fetchone()
+        if not tx: raise ValueError(f"No settled transaction for card '{card_id}'")
+        settled_p = int(round(float(tx["amount_inr"]) * 100))
+        prior_p = int(conn.execute("SELECT COALESCE(SUM(amount_paise), 0) FROM refunds WHERE card_id = ?", (card_id,)).fetchone()[0])
+        v_bal = round(float(conn.execute("SELECT balance_inr FROM master_vault WHERE vault_id = ?", (DEFAULT_VAULT_ID,)).fetchone()[0]), 2)
+        if ref_p <= 0 or prior_p + ref_p > settled_p:
+            conn.rollback()
+            return False, "", 0.0, round(prior_p / 100.0, 2), v_bal, f"Refund exceeds remaining settled amount (INR {(settled_p - prior_p) / 100.0:,.2f}).", tx["agent_id"]
+        rid = f"ref_{uuid4().hex[:10]}"
+        conn.execute("INSERT INTO refunds VALUES (?, ?, ?, ?, ?, ?)", (rid, card_id, tx["agent_id"], ref_p, reason, ts))
+        conn.execute("UPDATE master_vault SET balance_inr = ROUND(balance_inr + ?, 2) WHERE vault_id = ?", (ref_amt, DEFAULT_VAULT_ID))
+        conn.execute("UPDATE agent_accounts SET spent_today_inr = MAX(0.0, ROUND(spent_today_inr - ?, 2)) WHERE agent_id = ?", (ref_amt, tx["agent_id"]))
+        _insert_double_entry(conn, rid, f"merchant:{tx['merchant_name'].strip().lower()}", DEFAULT_VAULT_ID, ref_p, ts)
+        new_bal = round(float(conn.execute("SELECT balance_inr FROM master_vault WHERE vault_id = ?", (DEFAULT_VAULT_ID,)).fetchone()[0]), 2)
+    return True, rid, ref_amt, round((prior_p + ref_p) / 100.0, 2), new_bal, f"Refunded INR {ref_amt:,.2f} to vault.", tx["agent_id"]

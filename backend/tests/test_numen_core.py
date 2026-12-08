@@ -198,3 +198,20 @@ def test_layer_c_policy_as_code_shadow_mode_and_signed_receipts(temp_db):
         r_pk = client.post("/api/spend/evaluate", json={"agent_id": "agent-devops", "merchant_name": "RunPod Cloud", "merchant_domain": "runpod.io", "merchant_mcc": "CLOUD", "amount_inr": 4500.0}).json()
         assert r_pk["decision"] == "PASSKEY_REQUIRED" and r_pk["policy_eval"]["step_up_required"] is True
         assert client.delete("/api/policies/enf_step").json()["deleted"] is True
+
+
+def test_layer_d_multirail_x402_upi_partial_capture_and_refund(temp_db):
+    with TestClient(app) as client:
+        x402 = client.post("/api/spend/evaluate", json={"agent_id": "agent-devops", "merchant_name": "RunPod Cloud", "merchant_domain": "runpod.io", "merchant_mcc": "CLOUD", "amount_inr": 840.0, "rail": "X402_USDC"}).json()
+        assert x402["decision"] == "MINTED" and x402["rail_instrument"]["rail"] == "X402_USDC" and x402["rail_instrument"]["payload"]["usdc_amount"] == 10.0
+        upi = client.post("/api/spend/evaluate", json={"agent_id": "agent-devops", "merchant_name": "RunPod Cloud", "merchant_domain": "runpod.io", "merchant_mcc": "CLOUD", "amount_inr": 1000.0, "rail": "UPI_INTENT"}).json()
+        assert upi["decision"] == "MINTED" and upi["rail_instrument"]["payload"]["upi_uri"].startswith("upi://pay?")
+        cid = upi["virtual_card"]["card_id"]
+        pc = client.post(f"/api/cards/{cid}/charge", json={"merchant_name": "RunPod Cloud", "merchant_mcc": "CLOUD", "amount_inr": 600.0, "allow_partial": True}).json()
+        assert pc["approved"] is True and pc["vault_balance_inr"] == 1839400.0
+        r1 = client.post(f"/api/cards/{cid}/refund", json={"amount_inr": 200.0, "reason": "unused_gpu"}).json()
+        assert r1["refunded"] is True and r1["vault_balance_inr"] == 1839600.0 and r1["total_refunded_inr"] == 200.0
+        r2 = client.post(f"/api/cards/{cid}/refund", json={"amount_inr": 400.0}).json()
+        assert r2["refunded"] is True and r2["vault_balance_inr"] == 1840000.0
+        r_over = client.post(f"/api/cards/{cid}/refund", json={"amount_inr": 1.0}).json()
+        assert r_over["refunded"] is False and ledger.list_ledger_entries(db_path=temp_db)["balanced"] is True

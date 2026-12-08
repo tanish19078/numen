@@ -20,6 +20,7 @@ AgentStatus = Literal["ACTIVE", "PAUSED"]
 CardStatus = Literal["ACTIVE", "SETTLED", "EXPIRED", "SHREDDED", "VOIDED"]
 DecisionKind = Literal["MINTED", "BLOCKED", "PASSKEY_REQUIRED"]
 PasskeyStatus = Literal["PENDING", "APPROVED", "DENIED"]
+PaymentRail = Literal["CARD_JIT", "X402_USDC", "UPI_INTENT"]
 _SIG_FIELDS = frozenset({"canonical_hash", "signature_b64", "public_key_b64"})
 
 
@@ -83,7 +84,7 @@ class SpendRequest(BaseModel):
     amount_inr: float = Field(gt=0); currency: str = "INR"
     cart_items: list[str] = Field(default_factory=list); agent_reasoning: str = ""
     untrusted_dom_html: str = ""; checkout_terms_text: str = ""
-    idempotency_key: str | None = None; dom_attestation_hmac: str | None = None
+    idempotency_key: str | None = None; dom_attestation_hmac: str | None = None; rail: PaymentRail = "CARD_JIT"
 
 class CreateIntentMandateRequest(BaseModel):
     agent_id: str; natural_language_intent: str
@@ -134,17 +135,22 @@ class A2AMessage(BaseModel):
     trace_id: str; from_agent: str; to_agent: str; action: str
     payload: dict[str, Any] = Field(default_factory=dict); latency_ms: float = 0.0; timestamp: str
 
+class RailInstrument(BaseModel):
+    instrument_id: str; rail: PaymentRail; card_id: str; agent_id: str; merchant_name: str
+    exact_amount_inr: float; status: str; payload: dict[str, Any]; expires_at: str
+
 class EvaluationResponse(BaseModel):
     trace_id: str; decision: DecisionKind; summary: str; model_used: str; routing_reason: str
     latency_ms: float; ap2_verified: bool; attriguard: AttriGuardResult; fineprint: FinePrintResult
     budget: BudgetCheckResult; camel_provenance: CaMeLProvenanceResult | None = None
     policy_eval: PolicyEvalResult | None = None; virtual_card: VirtualCard | None = None
-    cart_mandate: CartMandate | None = None; payment_mandate: PaymentMandate | None = None
-    passkey_challenge: PasskeyChallenge | None = None; a2a_trace: list[A2AMessage] = Field(default_factory=list)
-    legacy_static_card_verdict: str; receipt_signature_b64: str | None = None; receipt_pubkey_b64: str | None = None
+    rail_instrument: RailInstrument | None = None; cart_mandate: CartMandate | None = None
+    payment_mandate: PaymentMandate | None = None; passkey_challenge: PasskeyChallenge | None = None
+    a2a_trace: list[A2AMessage] = Field(default_factory=list); legacy_static_card_verdict: str
+    receipt_signature_b64: str | None = None; receipt_pubkey_b64: str | None = None
 
 class MerchantChargeRequest(BaseModel):
-    merchant_name: str; merchant_mcc: str; amount_inr: float = Field(gt=0)
+    merchant_name: str; merchant_mcc: str; amount_inr: float = Field(gt=0); allow_partial: bool = False
 
 class MerchantChargeResponse(BaseModel):
     approved: bool; reason_code: str; message: str; card_status: CardStatus; vault_balance_inr: float
@@ -155,6 +161,12 @@ class HoldRecord(BaseModel):
 
 class VoidCardResponse(BaseModel):
     voided: bool; card_id: str; card_status: CardStatus; released_inr: float; vault_reserved_inr: float; message: str
+
+class RefundRequest(BaseModel):
+    amount_inr: float = Field(gt=0); reason: str = "merchant_refund"
+
+class RefundResponse(BaseModel):
+    refunded: bool; refund_id: str; card_id: str; refunded_inr: float; total_refunded_inr: float; vault_balance_inr: float; message: str
 
 class PasskeyResolveRequest(BaseModel):
     action: Literal["approve", "deny"]; approver_signature_b64: str | None = None; approver_pubkey_b64: str | None = None
@@ -328,7 +340,21 @@ def mint_scoped_virtual_card(agent_id: str, merchant_name: str, merchant_mcc: st
     sh = compute_scope_hmac(cid, merchant_name, merchant_mcc, exact_amount_inr, exp_iso, s.hmac_secret)
     return VirtualCard(card_id=cid, agent_id=agent_id, pan=pan, pan_masked=f"{pan[:4]} •••• •••• {pan[-4:]}", cvv=f"{secrets.randbelow(900) + 100}", exp_month=f"{exp.month:02d}", exp_year=str(exp.year + 2)[-2:], merchant_name=merchant_name, merchant_mcc=merchant_mcc.upper(), exact_amount_inr=round(float(exact_amount_inr), 2), status="ACTIVE", scope_hmac=sh, payment_mandate_id=payment_mandate_id, created_at=ts.isoformat(), expires_at=exp_iso)
 
-def validate_and_settle_charge(card: VirtualCard, merchant_name: str, merchant_mcc: str, charge_amount_inr: float, now: datetime | None = None, tolerance_bps: int = 0) -> tuple[bool, str, str, VirtualCard]:
+def build_rail_instrument(rail: PaymentRail, card: VirtualCard, merchant_domain: str) -> RailInstrument:
+    if rail == "X402_USDC":
+        usdc = round(card.exact_amount_inr / 84.0, 6)
+        raw = f"x402|{card.card_id}|{merchant_domain.lower()}|{usdc}|{card.expires_at}".encode("utf-8")
+        sig = base64.b64encode(get_default_signer().sign(raw)).decode("ascii")
+        payload = {"scheme": "x402-exact-usdc", "network": "base", "usdc_amount": usdc, "fx_inr_per_usdc": 84.0, "payee": merchant_domain.lower(), "valid_before": card.expires_at, "x_payment_signature": sig}
+    elif rail == "UPI_INTENT":
+        slug = "".join(c for c in card.merchant_name.lower() if c.isalnum())[:18] or "merchant"
+        uri = f"upi://pay?pa={slug}@numen&pn={card.merchant_name.replace(' ', '%20')}&am={card.exact_amount_inr:.2f}&cu=INR&tr={card.card_id}"
+        payload = {"upi_uri": uri, "vpa": f"{slug}@numen", "mandate_hmac": card.scope_hmac, "expires_at": card.expires_at}
+    else:
+        payload = {"pan_masked": card.pan_masked, "exp": f"{card.exp_month}/{card.exp_year}", "scope_hmac": card.scope_hmac}
+    return RailInstrument(instrument_id=f"inst_{uuid4().hex[:10]}", rail=rail, card_id=card.card_id, agent_id=card.agent_id, merchant_name=card.merchant_name, exact_amount_inr=card.exact_amount_inr, status=card.status, payload=payload, expires_at=card.expires_at)
+
+def validate_and_settle_charge(card: VirtualCard, merchant_name: str, merchant_mcc: str, charge_amount_inr: float, now: datetime | None = None, tolerance_bps: int = 0, allow_partial: bool = False) -> tuple[bool, str, str, VirtualCard]:
     ts = now or datetime.now(timezone.utc)
     if card.status == "SHREDDED": return False, "CARD_SHREDDED", "Card PAN permanently shredded after single-use settlement.", card
     if card.status != "ACTIVE": return False, f"CARD_{card.status}", f"Card is {card.status}.", card
@@ -338,7 +364,7 @@ def validate_and_settle_charge(card: VirtualCard, merchant_name: str, merchant_m
     if merchant_name.strip().lower() != card.merchant_name.strip().lower() or merchant_mcc.strip().upper() != card.merchant_mcc.strip().upper():
         return False, "MERCHANT_SCOPE_MISMATCH", f"Merchant '{merchant_name} ({merchant_mcc})' violates '{card.merchant_name} ({card.merchant_mcc})'.", card
     locked, charged = round(float(card.exact_amount_inr), 2), round(float(charge_amount_inr), 2)
-    ok = (charged == locked) if tolerance_bps == 0 else (locked <= charged <= round(locked * (1.0 + tolerance_bps / 10000.0), 2))
+    ok = (0.0 < charged <= locked) if allow_partial else ((charged == locked) if tolerance_bps == 0 else (locked <= charged <= round(locked * (1.0 + tolerance_bps / 10000.0), 2)))
     if not ok: return False, "AMOUNT_MISMATCH", f"Charge INR {charged:,.2f} violates locked INR {locked:,.2f}.", card
     return True, "SETTLED_AND_SHREDDED", f"Settled INR {charged:,.2f} with {merchant_name}; PAN *{card.pan[-4:]} shredded.", card.model_copy(update={"status": "SHREDDED", "settled_at": ts.isoformat()})
 
