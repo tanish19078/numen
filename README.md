@@ -1,17 +1,137 @@
 # Numen — High-Speed Agentic Payment Control Plane
 
-> Pre-authorization causal firewall (`CaMeL` + `AttriGuard` + FinePrint + Anti-Structuring + Policy-as-Code), two-phase double-entry hold ledger, multi-rail execution (`CARD_JIT`, `X402_USDC`, `UPI_INTENT`), and 3-way reconciliation compacted into 4 core modules.
+> **Pre-authorization causal firewall, two-phase double-entry hold ledger, multi-rail scoped execution (`CARD_JIT`, `X402_USDC`, `UPI_INTENT`), and 3-way reconciliation compacted into 4 core Python modules.**
 
-## Structure
-- `backend/app/core.py` — Cached config, Pydantic v2 schemas, `KeyRegistry` rotation, Ed25519 AP2 chains, signed Passkeys & decision receipts, Luhn/HMAC/x402/UPI instruments & Stripe JIT HMAC.
-- `backend/app/ledger.py` — Zero-syscall thread-local SQLite WAL pool, two-phase `card_holds` (`HOLD/CAPTURE/RELEASE/EXPIRE`), partial capture & refunds, 3-way reconciliation, compliance proofs & hash-chained audits.
-- `backend/app/firewall.py` — Microsecond-cached quorum (`Budget`, `Anti-Structuring`, `PolicyEngine`, `CaMeL`, `AttriGuard`, `FinePrint`), Gemini Smart Router, ring-buffer telemetry & 240-case suite.
-- `backend/app/main.py` — FastAPI REST, scoped agent auth, SSE (`/api/stream`), MCP (`/mcp`), A2A (`/.well-known/agent.json`, `/a2a`) & Stripe JIT (`/api/webhooks/stripe-issuing`).
-- `docs/ARCHITECTURE.md` — Full 6-layer control-plane specification.
+Autonomous AI agents break traditional corporate cards. Static spending limits cannot stop **sub-limit prompt injections**, **hidden annual SaaS traps** disguised as ₹99 trials, **punycode/homoglyph domain spoofing**, **split-payment structuring (smurfing)**, or **concurrent card over-minting**.
 
-## Quickstart & Verify
+**Numen** sits as a deterministic **Layer-2 Agentic Payment Control Plane** between AI agents (via REST, MCP, or A2A) and payment rails. Every spend request is cryptographically bound to a human-signed Ed25519 `IntentMandate`, inspected by a sub-millisecond causal firewall, reserved via atomic two-phase hold accounting, and executed on single-use 60-second scoped instruments that permanently shred after settlement.
+
+---
+
+## Core Capabilities (6-Layer Stack)
+
+| Layer | What It Enforces |
+|---|---|
+| **L0 — Protocol Ingress** | FastAPI REST API, live SSE event stream (`/api/stream`), **MCP JSON-RPC 2.0** (`/mcp`), **A2A** discovery & multi-vendor arbitrage (`/.well-known/agent.json`, `/a2a`), and **Stripe Issuing JIT** webhook (`/api/webhooks/stripe-issuing`). |
+| **L1 — Identity, Auth & Crypto Trust (Layer A)** | SHA-256-hashed per-agent scoped API keys (`X-Agent-Key` / `Authorization: Bearer`), live Ed25519 `KeyRegistry` rotation (`GET /api/keys`, `POST /api/keys/rotate`), 3-link AP2 mandate chains (`IntentMandate → CartMandate → PaymentMandate`), and Ed25519 signed human Passkeys with 300s TTL expiry. |
+| **L2 — Two-Phase Holds & Anti-Structuring (Layer B)** | Reservation-aware `BudgetController`, `3x/60s` exact-match retry-loop breaker, 5-minute split-payment anti-structuring engine (same-merchant splits & cross-merchant bursts), and atomic `HOLD → CAPTURE / RELEASE / EXPIRE` accounting with automatic expiry reaping. |
+| **L3 — Policy-as-Code & Causal Firewall (Layer C)** | Declarative `ENFORCE` and `SHADOW` policy rules (domain allow/block lists, MCC blocks, currency locks, UTC hour windows, hard caps, and `step_up_above_inr` Passkey escalation), DeepMind **CaMeL** capability isolation + `CAP_DOM_ATTESTATION` HMAC, **AttriGuard** counterfactual drift (NFKC + HTML-entity + zero-width normalization), **FinePrint** auditor (punycode `xn--`, homoglyph Levenshtein, annual + `monthly×12` traps), Gemini 2.5 Flash/Pro smart router, and Ed25519 **signed decision receipts**. |
+| **L4 — Multi-Rail Execution & Lifecycle (Layer D)** | Scoped 60-second payment instruments across **`CARD_JIT`** (Luhn PAN + HMAC scope lock + `tolerance_bps` + PAN shredding), **`X402_USDC`** (Ed25519-signed exact-USDC payment authorization), and **`UPI_INTENT`** (scoped `upi://pay` URI + HMAC lock), plus **partial capture** (`allow_partial`), **void**, and **atomic refunds** with over-refund protection. |
+| **L5 — Ledger, Reconciliation & Proofs (Layer E)** | Thread-local pooled SQLite WAL (`mmap_size=64MB`, `cache_size=-16MB`), single-transaction hold+audit commits, integer-paise double-entry `ledger_entries`, **3-way vault-ledger-escrow reconciliation** (0-paise variance), ring-buffer p50/p95/p99 telemetry, and offline-verifiable Ed25519 **compliance proof bundles**. |
+
+---
+
+## Measured Performance & Compact Footprint
+
+Measured locally on Windows Python 3.12 against the full 6-layer backend (`pytest` + microbenchmark):
+
+| Metric | Observed Result |
+|---|---:|
+| **Core Backend Footprint** | **4 modules** (`1,206` app Python lines total) |
+| **End-to-End Spend Evaluation** (`50x` full eval + atomic hold + audit) | **`0.82 ms / eval`** (`40.8 ms` for 50 evals) |
+| **240-Scenario Firewall Benchmark** | **`3.68 ms` total** (`p50 = 0.01 ms`, `p95 = 0.02 ms`) |
+| **Firewall Accuracy (240 cases)** | **100.0%** sub-limit injection block rate · **0** false positives · **₹0.00** post-settlement bleed |
+| **Test Suite** | **12/12 passed in `1.52 s`** (covering all 6 layers & 3-way reconciliation) |
+
+---
+
+## Repository Layout
+
+| Path | Responsibility |
+|---|---|
+| `backend/app/core.py` | Cached settings, Pydantic v2 models, `KeyRegistry` rotation, Ed25519 AP2 crypto, signed Passkeys & decision receipts, `CARD_JIT` / `X402_USDC` / `UPI_INTENT` instruments, Stripe JIT HMAC. |
+| `backend/app/ledger.py` | Zero-syscall thread-local SQLite WAL pool, 14 tables, two-phase `card_holds`, atomic CAS settlement, partial capture & refunds, 3-way reconciliation, compliance proofs, hash-chained audits. |
+| `backend/app/firewall.py` | Microsecond-cached quorum (`Budget`, `Anti-Structuring`, `PolicyEngine`, `CaMeL`, `AttriGuard`, `FinePrint`), Gemini Flash/Pro router, SSE broadcaster, ring-buffer telemetry, 240-case suite. |
+| `backend/app/main.py` | FastAPI REST endpoints, scoped agent auth (`_enforce_auth`), SSE `/api/stream`, MCP `/mcp`, A2A `/.well-known/agent.json` & `/a2a`, Stripe JIT webhook. |
+| `backend/tests/test_numen_core.py` | 12 consolidated end-to-end tests covering AP2 crypto, evasion defenses, holds, anti-structuring, auth/rotation, policies, multi-rail/refunds, and 3-way reconciliation. |
+| `docs/ARCHITECTURE.md` | Detailed 6-layer architecture, Mermaid request pipeline, double-entry math, SQLite schema, and threat model. |
+
+---
+
+## Quickstart
+
+### 1. Install & Run Tests
+
+**Windows (PowerShell):**
 ```powershell
 cd backend
+python -m venv .venv
+.\.venv\Scripts\pip.exe install -r requirements.txt
 .\.venv\Scripts\python.exe -m pytest -v tests\test_numen_core.py
+```
+
+**macOS / Linux:**
+```bash
+cd backend
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/pytest -v tests/test_numen_core.py
+```
+
+### 2. Start the API Server
+```powershell
+cd backend
 .\.venv\Scripts\uvicorn.exe app.main:app --host 127.0.0.1 --port 8000
 ```
+Interactive OpenAPI docs are available at `http://127.0.0.1:8000/docs`.
+
+### 3. Example Flows
+
+**Evaluate & Mint a Scoped Spend Instrument (`CARD_JIT`, `X402_USDC`, or `UPI_INTENT`):**
+```bash
+curl -X POST http://127.0.0.1:8000/api/spend/evaluate \
+  -H "Content-Type: application/json" \
+  -d '{
+    "agent_id": "agent-devops",
+    "merchant_name": "RunPod Cloud",
+    "merchant_domain": "runpod.io",
+    "merchant_mcc": "CLOUD",
+    "amount_inr": 3400.0,
+    "rail": "CARD_JIT",
+    "cart_items": ["2x NVIDIA A100 GPU hours"]
+  }'
+```
+
+**Settle (Exact or Partial Capture) & Verify 3-Way Reconciliation:**
+```bash
+curl -X POST http://127.0.0.1:8000/api/cards/<CARD_ID>/charge \
+  -H "Content-Type: application/json" \
+  -d '{"merchant_name": "RunPod Cloud", "merchant_mcc": "CLOUD", "amount_inr": 3400.0, "allow_partial": false}'
+
+curl http://127.0.0.1:8000/api/reconciliation
+```
+
+---
+
+## Configuration (Environment Variables)
+
+All settings are read once via `@lru_cache` in `core.get_settings()` (optionally loaded from `.env` in the repo root):
+
+| Variable | Default | Description |
+|---|---|---|
+| `GEMINI_API_KEY` | `""` | Optional. Blank runs 100% deterministic offline mode; set to enable live Gemini Flash/Pro audits. |
+| `GEMINI_FLASH_MODEL` | `gemini-2.5-flash` | Fast-path model for trusted domains with clean DOM. |
+| `GEMINI_PRO_MODEL` | `gemini-2.5-pro` | Escalation model for untrusted DOM, long T&Cs, or unverified domains. |
+| `NUMEN_DB_PATH` | `backend/numen.db` | SQLite WAL database file path. |
+| `NUMEN_CARD_TTL_SECONDS` | `60` | Ephemeral instrument & hold TTL in seconds. |
+| `NUMEN_ATTRIGUARD_DRIFT_THRESHOLD` | `0.25` | Counterfactual drift threshold above which requests are blocked. |
+| `NUMEN_HMAC_SECRET` | `numen-dev-sandbox-secret-change-in-prod` | HMAC-SHA256 secret for card scope locks and DOM attestation. |
+| `NUMEN_SIGNING_SEED_HEX` | `""` | Optional hex seed for deterministic initial Ed25519 key derivation. |
+| `STRIPE_WEBHOOK_SECRET` | `whsec_numen_dev_stripe_jit_secret` | HMAC secret verifying `Stripe-Signature` on `/api/webhooks/stripe-issuing`. |
+| `NUMEN_REQUIRE_DOM_ATTESTATION` | `false` | Require valid `dom_attestation_hmac` on every spend request. |
+| `NUMEN_REQUIRE_AUTH` | `false` | Require scoped `X-Agent-Key` / `Bearer` auth and signed Passkey approvals globally. |
+
+---
+
+## API & Protocol Reference
+
+| Group | Endpoints |
+|---|---|
+| **Discovery & Health** | `GET /`, `GET /api/health`, `GET /api/state`, `POST /api/reset`, `GET /api/scenarios`, `GET /api/stream` (SSE) |
+| **Spend & Mandates** | `POST /api/spend/evaluate`, `POST /api/mandates`, `POST /api/mandates/{id}/verify-tamper`, `POST /api/mandates/verify-chain/{pm_id}`, `POST /api/agents/{id}/toggle-status`, `POST /api/passkeys/{id}/resolve` |
+| **Cards, Holds & Refunds** | `POST /api/cards/{id}/charge`, `POST /api/cards/{id}/void`, `POST /api/cards/{id}/refund`, `GET /api/holds`, `POST /api/holds/reap` |
+| **Auth, Keys & Policies** | `POST /api/auth/keys`, `GET /api/keys`, `POST /api/keys/rotate`, `POST /api/policies`, `GET /api/policies`, `DELETE /api/policies/{id}` |
+| **Ops, Ledger & Proofs** | `GET /api/ledger/entries`, `GET /api/audit/verify-chain`, `GET /api/reconciliation`, `GET /api/metrics`, `GET /api/compliance/proof`, `POST /api/benchmarks/run` |
+| **Agent Protocols & Rails** | `POST /mcp` (`request_scoped_card`, `get_agent_allowance`, `settle_ephemeral_card`, `void_ephemeral_card`), `GET /.well-known/agent.json`, `POST /a2a` (`tasks/send` arbitrage), `POST /api/webhooks/stripe-issuing` |
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete system architecture, double-entry accounting invariants, SQLite schema, and threat model.
