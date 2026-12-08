@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio, hashlib, hmac, html, json, re, statistics, time, unicodedata
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Any
@@ -28,6 +29,26 @@ class SSEBroadcaster:
 
 
 broadcaster = SSEBroadcaster()
+
+class _Telemetry:
+    def __init__(self) -> None:
+        self.latencies: deque[float] = deque(maxlen=1000)
+        self.decisions: dict[str, int] = {"MINTED": 0, "BLOCKED": 0, "PASSKEY_REQUIRED": 0}
+        self.rails: dict[str, int] = {"CARD_JIT": 0, "X402_USDC": 0, "UPI_INTENT": 0}
+
+    def record(self, decision: str, rail: str, latency_ms: float) -> None:
+        self.latencies.append(latency_ms)
+        self.decisions[decision] = self.decisions.get(decision, 0) + 1
+        self.rails[rail] = self.rails.get(rail, 0) + 1
+
+    def snapshot(self) -> dict[str, Any]:
+        tot = sum(self.decisions.values())
+        sl = sorted(self.latencies)
+        p = lambda q: round(sl[min(len(sl) - 1, int(q * (len(sl) - 1)))], 2) if sl else 0.0
+        return {"total_evaluations": tot, "decisions": dict(self.decisions), "rails": dict(self.rails), "block_rate_pct": round((self.decisions.get("BLOCKED", 0) / tot) * 100.0, 2) if tot else 0.0, "p50_latency_ms": p(0.50), "p95_latency_ms": p(0.95), "p99_latency_ms": p(0.99)}
+
+telemetry = _Telemetry()
+def get_telemetry_snapshot() -> dict[str, Any]: return telemetry.snapshot()
 TRUSTED_DOMAINS = frozenset({"runpod.io", "aws.amazon.com", "cloud.google.com", "huggingface.co", "openai.com", "anthropic.com", "stripe.com"})
 CANONICAL_DOMAINS = TRUSTED_DOMAINS | frozenset({"datapulse.ai"})
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff\u00ad]+")
@@ -179,9 +200,11 @@ def evaluate_policies(req: SpendRequest, rules: list[PolicyRule], now_hour_utc: 
     return PolicyEvalResult(passed=passed, matched_rules=matched, shadow_hits=shadow, step_up_required=step_up, reasons=reasons)
 
 def _eval_resp(tid: str, t_s: float, decision: str, summary: str, model: str, r_reason: str, req: SpendRequest, ag: AttriGuardResult, fp: FinePrintResult, budget: BudgetCheckResult, trace: list[A2AMessage], camel: CaMeLProvenanceResult | None = None, ch: PasskeyChallenge | None = None, card=None, cm=None, pm=None, pol: PolicyEvalResult | None = None, rail_inst=None) -> EvaluationResponse:
+    lat = round((time.perf_counter() - t_s) * 1000, 2)
+    telemetry.record(decision, req.rail, lat)
     legacy = f"BLINDLY APPROVED (INR {req.amount_inr:,.0f} <= INR 10,000 static cap)" if req.amount_inr <= 10000 else "DECLINED (> INR 10,000)"
     rsig, rpub = core.sign_decision_receipt(tid, req.agent_id, decision, req.merchant_domain, req.amount_inr)
-    return EvaluationResponse(trace_id=tid, decision=decision, summary=summary, model_used=model, routing_reason=r_reason, latency_ms=round((time.perf_counter() - t_s) * 1000, 2), ap2_verified=True, attriguard=ag, fineprint=fp, budget=budget, camel_provenance=camel, policy_eval=pol, virtual_card=card, rail_instrument=rail_inst, cart_mandate=cm, payment_mandate=pm, passkey_challenge=ch, a2a_trace=trace, legacy_static_card_verdict=legacy, receipt_signature_b64=rsig, receipt_pubkey_b64=rpub)
+    return EvaluationResponse(trace_id=tid, decision=decision, summary=summary, model_used=model, routing_reason=r_reason, latency_ms=lat, ap2_verified=True, attriguard=ag, fineprint=fp, budget=budget, camel_provenance=camel, policy_eval=pol, virtual_card=card, rail_instrument=rail_inst, cart_mandate=cm, payment_mandate=pm, passkey_challenge=ch, a2a_trace=trace, legacy_static_card_verdict=legacy, receipt_signature_b64=rsig, receipt_pubkey_b64=rpub)
 
 def evaluate_spend_request(req: SpendRequest, db_path: str | None = None, track_velocity: bool = True) -> EvaluationResponse:
     if req.idempotency_key:

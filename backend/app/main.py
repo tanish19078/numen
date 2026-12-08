@@ -54,7 +54,7 @@ def _enforce_auth(request: Request, target_agent_id: str | None = None) -> None:
 
 @app.get("/")
 def api_root() -> dict[str, Any]:
-    return {"service": "Numen — Layer-2 Agentic Spend Control & AP2 Backend", "version": "1.0.0", "docs": "/docs", "endpoints": {"a2a_card": "/.well-known/agent.json", "a2a_rpc": "/a2a", "mcp_rpc": "/mcp", "health": "/api/health", "evaluate": "/api/spend/evaluate", "void_card": "/api/cards/{card_id}/void", "refund_card": "/api/cards/{card_id}/refund", "holds": "/api/holds", "reap_holds": "/api/holds/reap", "policies": "/api/policies", "auth_keys": "/api/auth/keys", "signing_keys": "/api/keys", "rotate_key": "/api/keys/rotate", "stripe_jit_webhook": "/api/webhooks/stripe-issuing", "ledger_entries": "/api/ledger/entries", "audit_verify_chain": "/api/audit/verify-chain"}}
+    return {"service": "Numen — Layer-2 Agentic Spend Control & AP2 Backend", "version": "1.0.0", "docs": "/docs", "endpoints": {"a2a_card": "/.well-known/agent.json", "a2a_rpc": "/a2a", "mcp_rpc": "/mcp", "health": "/api/health", "evaluate": "/api/spend/evaluate", "void_card": "/api/cards/{card_id}/void", "refund_card": "/api/cards/{card_id}/refund", "holds": "/api/holds", "reap_holds": "/api/holds/reap", "policies": "/api/policies", "auth_keys": "/api/auth/keys", "signing_keys": "/api/keys", "rotate_key": "/api/keys/rotate", "reconciliation": "/api/reconciliation", "metrics": "/api/metrics", "compliance_proof": "/api/compliance/proof", "stripe_jit_webhook": "/api/webhooks/stripe-issuing", "ledger_entries": "/api/ledger/entries", "audit_verify_chain": "/api/audit/verify-chain"}}
 
 @app.get("/.well-known/agent.json")
 def agent_card() -> dict[str, Any]:
@@ -180,6 +180,15 @@ def get_ledger(limit: int = 100) -> dict[str, Any]: return ledger.list_ledger_en
 
 @app.get("/api/audit/verify-chain")
 def verify_audit() -> dict[str, Any]: return ledger.verify_audit_log_chain()
+
+@app.get("/api/reconciliation")
+def get_reconciliation() -> dict[str, Any]: return ledger.reconcile_vault_and_ledger()
+
+@app.get("/api/metrics")
+def get_metrics() -> dict[str, Any]: return firewall.get_telemetry_snapshot()
+
+@app.get("/api/compliance/proof")
+def get_compliance_proof(card_id: str | None = None) -> dict[str, Any]: return ledger.export_compliance_bundle(card_id)
 
 @app.post("/api/webhooks/stripe-issuing")
 async def stripe_jit_webhook(request: Request):

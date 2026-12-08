@@ -215,3 +215,23 @@ def test_layer_d_multirail_x402_upi_partial_capture_and_refund(temp_db):
         assert r2["refunded"] is True and r2["vault_balance_inr"] == 1840000.0
         r_over = client.post(f"/api/cards/{cid}/refund", json={"amount_inr": 1.0}).json()
         assert r_over["refunded"] is False and ledger.list_ledger_entries(db_path=temp_db)["balanced"] is True
+
+
+def test_layer_e_reconciliation_metrics_and_signed_compliance_proof(temp_db):
+    with TestClient(app) as client:
+        c1 = client.post("/api/spend/evaluate", json={"agent_id": "agent-devops", "merchant_name": "RunPod Cloud", "merchant_domain": "runpod.io", "merchant_mcc": "CLOUD", "amount_inr": 2000.0}).json()["virtual_card"]["card_id"]
+        c2 = client.post("/api/spend/evaluate", json={"agent_id": "agent-devops", "merchant_name": "RunPod Cloud", "merchant_domain": "runpod.io", "merchant_mcc": "CLOUD", "amount_inr": 1500.0}).json()["virtual_card"]["card_id"]
+        c3 = client.post("/api/spend/evaluate", json={"agent_id": "agent-procurement", "merchant_name": "DataPulse", "merchant_domain": "datapulse.ai", "merchant_mcc": "DATA", "amount_inr": 1000.0}).json()["virtual_card"]["card_id"]
+        assert client.post(f"/api/cards/{c1}/charge", json={"merchant_name": "RunPod Cloud", "merchant_mcc": "CLOUD", "amount_inr": 1200.0, "allow_partial": True}).json()["approved"] is True
+        assert client.post(f"/api/cards/{c1}/refund", json={"amount_inr": 300.0}).json()["refunded"] is True
+        assert client.post(f"/api/cards/{c2}/void").json()["voided"] is True
+        with ledger.get_conn(temp_db) as conn: conn.execute("UPDATE card_holds SET expires_at = '2000-01-01T00:00:00+00:00' WHERE card_id = ?", (c3,))
+        assert client.post("/api/holds/reap").json()["reaped_count"] == 1
+
+        rec = client.get("/api/reconciliation").json()
+        assert rec["reconciled"] is True and rec["vault_variance_paise"] == 0 and rec["escrow_variance_paise"] == 0
+        met = client.get("/api/metrics").json()
+        assert met["total_evaluations"] >= 3 and met["p50_latency_ms"] >= 0.0
+        proof = client.get(f"/api/compliance/proof?card_id={c1}").json()
+        assert core.verify_mandate(proof, proof["signature_b64"], proof["public_key_b64"], check_expiry=False) is True
+        assert core.verify_mandate({**proof, "mandates_count": 999}, proof["signature_b64"], proof["public_key_b64"], check_expiry=False) is False

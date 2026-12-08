@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Iterator
 from uuid import uuid4
 
-from .core import AgentAccount, AuditEvent, CartMandate, HoldRecord, IntentMandate, MasterVault, PasskeyChallenge, PaymentMandate, PolicyRule, VirtualCard, create_intent_mandate, get_settings
+from .core import AgentAccount, AuditEvent, CartMandate, HoldRecord, IntentMandate, MasterVault, PasskeyChallenge, PaymentMandate, PolicyRule, VirtualCard, create_intent_mandate, get_default_signer, get_settings, sign_mandate
 
 DEFAULT_VAULT_ID, DEFAULT_VAULT_NAME, DEFAULT_VAULT_BALANCE = "vault_acme_01", "Acme AI Labs — Operating Vault", 1840000.0
 _GENESIS_HASH, _LOCAL = "0" * 64, threading.local()
@@ -419,3 +419,26 @@ def refund_settled_card_atomic(card_id: str, amount_inr: float, reason: str = "m
         _insert_double_entry(conn, rid, f"merchant:{tx['merchant_name'].strip().lower()}", DEFAULT_VAULT_ID, ref_p, ts)
         new_bal = round(float(conn.execute("SELECT balance_inr FROM master_vault WHERE vault_id = ?", (DEFAULT_VAULT_ID,)).fetchone()[0]), 2)
     return True, rid, ref_amt, round((prior_p + ref_p) / 100.0, 2), new_bal, f"Refunded INR {ref_amt:,.2f} to vault.", tx["agent_id"]
+
+def reconcile_vault_and_ledger(db_path: str | None = None) -> dict:
+    pk = _resolve_path(db_path)
+    with get_conn(db_path) as conn:
+        _reap_expired_holds(conn, path_key=pk)
+        tot = conn.execute("SELECT COALESCE(SUM(CASE WHEN direction='DEBIT' THEN amount_paise ELSE 0 END),0) AS d, COALESCE(SUM(CASE WHEN direction='CREDIT' THEN amount_paise ELSE 0 END),0) AS c FROM ledger_entries").fetchone()
+        v_flow = int(conn.execute("SELECT COALESCE(SUM(CASE WHEN direction='CREDIT' THEN amount_paise ELSE -amount_paise END),0) FROM ledger_entries WHERE account_id = ?", (DEFAULT_VAULT_ID,)).fetchone()[0])
+        escrow_p = int(conn.execute("SELECT COALESCE(SUM(CASE WHEN direction='CREDIT' THEN amount_paise ELSE -amount_paise END),0) FROM ledger_entries WHERE account_id LIKE 'hold:%'").fetchone()[0])
+        holds_p = int(conn.execute("SELECT COALESCE(SUM(amount_paise), 0) FROM card_holds WHERE status = 'HELD'").fetchone()[0])
+        v_bal = float(conn.execute("SELECT balance_inr FROM master_vault WHERE vault_id = ?", (DEFAULT_VAULT_ID,)).fetchone()[0])
+    d_p, c_p = int(tot["d"]), int(tot["c"])
+    exp_avail = int(round(DEFAULT_VAULT_BALANCE * 100)) + v_flow
+    act_avail = int(round(v_bal * 100)) - holds_p
+    balanced = (d_p == c_p)
+    reconciled = balanced and (exp_avail == act_avail) and (escrow_p == holds_p)
+    return {"reconciled": reconciled, "double_entry_balanced": balanced, "total_debits_paise": d_p, "total_credits_paise": c_p, "expected_available_vault_paise": exp_avail, "actual_available_vault_paise": act_avail, "vault_variance_paise": act_avail - exp_avail, "escrow_ledger_paise": escrow_p, "active_holds_paise": holds_p, "escrow_variance_paise": escrow_p - holds_p}
+
+def export_compliance_bundle(card_id: str | None = None, db_path: str | None = None) -> dict:
+    holds = [h.model_dump() for h in list_holds(limit=100, db_path=db_path) if not card_id or h.card_id == card_id]
+    mandates = [m for m in list_mandates(limit=100, db_path=db_path) if not card_id or m.get("card_id") == card_id]
+    payload = {"vault": get_vault(db_path).model_dump(), "reconciliation": reconcile_vault_and_ledger(db_path), "audit_chain": verify_audit_log_chain(db_path), "holds": holds, "mandates_count": len(mandates), "card_filter": card_id, "signer_key_id": get_default_signer().key_id(), "exported_at": datetime.now(timezone.utc).isoformat()}
+    h, sig, pub = sign_mandate(payload)
+    return {**payload, "canonical_hash": h, "signature_b64": sig, "public_key_b64": pub}
