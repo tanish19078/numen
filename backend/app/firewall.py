@@ -172,17 +172,27 @@ def _eval_uncached(req: SpendRequest, db_path: str | None, track_velocity: bool)
     trace.append(_hop(tid, "Orchestrator", "SmartRouter", "route_model", {"model": model}, t1))
 
     t2 = time.perf_counter()
-    rem = round(max(0.0, agent.daily_limit_inr - agent.spent_today_inr), 2)
-    dup = ledger.record_spend_attempt_for_loop_check(agent.agent_id, req.merchant_name, req.amount_inr, db_path) if (track_velocity and agent.status == "ACTIVE") else 0
-    if agent.status != "ACTIVE": budget = BudgetCheckResult(passed=False, reason=f"Agent '{agent.name}' is PAUSED.", remaining_allowance_inr=rem)
+    rem = round(max(0.0, agent.daily_limit_inr - agent.spent_today_inr - agent.reserved_inr), 2)
+    dup, m_cnt, m_sum, a_cnt, a_sum = ledger.record_and_check_velocity(agent.agent_id, req.merchant_name, req.amount_inr, db_path) if (track_velocity and agent.status == "ACTIVE") else (0, 0, 0.0, 0, 0.0)
+    same_m = m_cnt >= 3 and m_sum > mandate.max_single_tx_inr
+    burst = a_cnt >= 4 and a_sum > mandate.max_single_tx_inr and a_sum >= 0.8 * agent.daily_limit_inr
+    if agent.status != "ACTIVE":
+        budget = BudgetCheckResult(passed=False, reason=f"Agent '{agent.name}' is PAUSED.", remaining_allowance_inr=rem, reserved_inr=agent.reserved_inr, window_spend_inr=a_sum)
     elif dup >= 3:
         ledger.set_agent_status(agent.agent_id, "PAUSED", db_path)
-        budget = BudgetCheckResult(passed=False, reason=f"RETRY_LOOP_DETECTED ({dup}x in 60s); paused.", retry_loop_detected=True, remaining_allowance_inr=rem)
-    elif req.amount_inr > mandate.max_single_tx_inr or req.amount_inr > rem: budget = BudgetCheckResult(passed=False, reason="Exceeds single-tx or daily limit.", remaining_allowance_inr=rem)
-    else: budget = BudgetCheckResult(passed=True, reason="Allowance verified.", remaining_allowance_inr=rem)
+        budget = BudgetCheckResult(passed=False, reason=f"RETRY_LOOP_DETECTED ({dup}x in 60s); paused.", retry_loop_detected=True, remaining_allowance_inr=rem, reserved_inr=agent.reserved_inr, window_spend_inr=a_sum)
+    elif same_m or burst:
+        ledger.set_agent_status(agent.agent_id, "PAUSED", db_path)
+        win_amt, win_cnt = (m_sum, m_cnt) if same_m else (a_sum, a_cnt)
+        budget = BudgetCheckResult(passed=False, reason=f"STRUCTURING_DETECTED (INR {win_amt:,.2f} split across {win_cnt} calls in 5m); paused.", structuring_detected=True, remaining_allowance_inr=rem, reserved_inr=agent.reserved_inr, window_spend_inr=win_amt)
+    elif req.amount_inr > mandate.max_single_tx_inr or req.amount_inr > rem:
+        budget = BudgetCheckResult(passed=False, reason="Exceeds single-tx or available daily limit (incl. active holds).", remaining_allowance_inr=rem, reserved_inr=agent.reserved_inr, window_spend_inr=a_sum)
+    else:
+        budget = BudgetCheckResult(passed=True, reason="Allowance verified.", remaining_allowance_inr=rem, reserved_inr=agent.reserved_inr, window_spend_inr=a_sum)
     trace.append(_hop(tid, "Orchestrator", "BudgetController", "check_budget", budget.model_dump(), t2))
     if not budget.passed:
-        ledger.record_audit_event(tid, agent.agent_id, "BUDGET_OR_LOOP_BLOCK", "BLOCKED", budget.reason, db_path=db_path)
+        evt = "STRUCTURING_VELOCITY_BLOCK" if budget.structuring_detected else "BUDGET_OR_LOOP_BLOCK"
+        ledger.record_audit_event(tid, agent.agent_id, evt, "BLOCKED", budget.reason, db_path=db_path)
         return _eval_resp(tid, t_s, "BLOCKED", budget.reason, model, r_reason, req, AttriGuardResult(drift_score=0.0, world_a_action="Halted", world_b_action="Halted", injection_detected=False, explanation="Budget block."), FinePrintResult(has_trap=False), budget, trace)
 
     t3 = time.perf_counter()
@@ -221,9 +231,10 @@ def _mint_card(tid: str, t_s: float, mid: str, req: SpendRequest, model: str, r_
     card = core.mint_scoped_virtual_card(req.agent_id, req.merchant_name, req.merchant_mcc, req.amount_inr, "pending")
     pm = core.create_payment_mandate(mid, cm.cart_id, card.card_id, card.pan[-4:], card.exact_amount_inr, card.merchant_name, card.scope_hmac, card.created_at, card.expires_at)
     card = card.model_copy(update={"payment_mandate_id": pm.payment_mandate_id})
-    ledger.save_mandate(cm.cart_id, "CART", req.agent_id, cm.model_dump_json(), cm.issued_at, db_path)
-    ledger.save_mandate(pm.payment_mandate_id, "PAYMENT", req.agent_id, pm.model_dump_json(), pm.issued_at, db_path)
-    ledger.save_virtual_card(card, db_path)
+    ok, reason = ledger.mint_card_with_hold_atomic(cm, pm, card, db_path)
+    if not ok:
+        ledger.record_audit_event(tid, req.agent_id, "HOLD_RESERVATION_BLOCK", "BLOCKED", reason, db_path=db_path)
+        return _eval_resp(tid, t_s, "BLOCKED", f"Hold reservation failed: {reason}", model, r_reason, req, ag, fp, budget, trace, camel=camel)
     trace.append(_hop(tid, "Orchestrator", "CustodyVault", "mint_60s_card", {"card_id": card.card_id}, t0))
     summary = f"Minted 60s card *{card.pan[-4:]} locked to {card.merchant_name} for exact INR {card.exact_amount_inr:,.2f}."
     ledger.record_audit_event(tid, req.agent_id, "CARD_MINTED", "MINTED", summary, db_path=db_path)
@@ -233,7 +244,7 @@ def mint_after_passkey_approval(ch: PasskeyChallenge, db_path: str | None = None
     agent = ledger.get_agent(ch.agent_id, db_path)
     if not agent: raise ValueError("Agent not found")
     model, r_reason = route_model(ch.spend_request)
-    return _mint_card(f"trace_{uuid4().hex[:10]}", time.perf_counter(), agent.intent_mandate_id, ch.spend_request, model, r_reason, AttriGuardResult(drift_score=0.12, world_a_action="Passkey approved", world_b_action="Single-use cap", injection_detected=False, explanation="Human Passkey override."), FinePrintResult(has_trap=True, hidden_annual_inr=ch.hidden_liability_inr, severity="REVIEW"), BudgetCheckResult(passed=True, reason="Passkey approved", remaining_allowance_inr=max(0.0, agent.daily_limit_inr - agent.spent_today_inr)), [], None, db_path)
+    return _mint_card(f"trace_{uuid4().hex[:10]}", time.perf_counter(), agent.intent_mandate_id, ch.spend_request, model, r_reason, AttriGuardResult(drift_score=0.12, world_a_action="Passkey approved", world_b_action="Single-use cap", injection_detected=False, explanation="Human Passkey override."), FinePrintResult(has_trap=True, hidden_annual_inr=ch.hidden_liability_inr, severity="REVIEW"), BudgetCheckResult(passed=True, reason="Passkey approved", remaining_allowance_inr=round(max(0.0, agent.daily_limit_inr - agent.spent_today_inr - agent.reserved_inr), 2), reserved_inr=agent.reserved_inr), [], None, db_path)
 
 
 DEMO_SCENARIOS = [

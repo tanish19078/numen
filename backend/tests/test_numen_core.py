@@ -112,3 +112,41 @@ def test_endpoints_mcp_a2a_stripe_jit_passkey_and_240_benchmarks(temp_db):
         assert a2a["status"]["state"] == "completed" and a2a["artifacts"][0]["parts"][0]["data"]["selected_quote"]["merchant_domain"] == "runpod.io"
     b = firewall.run_240_benchmarks()
     assert b.total_cases == 240 and b.injection_block_rate_pct == 100.0 and b.legit_false_positives == 0 and b.post_settlement_bleed_inr == 0.0
+
+
+def test_two_phase_holds_prevent_overminting_void_and_expiry_reap(temp_db):
+    c1 = firewall.evaluate_spend_request(SpendRequest(agent_id="agent-devops", merchant_name="RunPod Cloud", merchant_domain="runpod.io", merchant_mcc="CLOUD", amount_inr=14000.0), db_path=temp_db, track_velocity=False)
+    assert c1.decision == "MINTED" and ledger.get_agent("agent-devops", temp_db).reserved_inr == 14000.0 and ledger.get_vault(temp_db).reserved_inr == 14000.0
+    over = firewall.evaluate_spend_request(SpendRequest(agent_id="agent-devops", merchant_name="RunPod Cloud", merchant_domain="runpod.io", merchant_mcc="CLOUD", amount_inr=12000.0), db_path=temp_db, track_velocity=False)
+    assert over.decision == "BLOCKED" and over.budget.reserved_inr == 14000.0 and over.budget.remaining_allowance_inr == 11000.0
+    c2 = firewall.evaluate_spend_request(SpendRequest(agent_id="agent-devops", merchant_name="RunPod Cloud", merchant_domain="runpod.io", merchant_mcc="CLOUD", amount_inr=10000.0), db_path=temp_db, track_velocity=False)
+    assert c2.decision == "MINTED" and ledger.get_agent("agent-devops", temp_db).reserved_inr == 24000.0
+
+    with TestClient(app) as client:
+        v = client.post(f"/api/cards/{c1.virtual_card.card_id}/void").json()
+        assert v["voided"] is True and v["card_status"] == "VOIDED" and v["released_inr"] == 14000.0 and v["vault_reserved_inr"] == 10000.0
+        c3 = firewall.evaluate_spend_request(SpendRequest(agent_id="agent-devops", merchant_name="RunPod Cloud", merchant_domain="runpod.io", merchant_mcc="CLOUD", amount_inr=12000.0), db_path=temp_db, track_velocity=False)
+        assert c3.decision == "MINTED" and ledger.get_agent("agent-devops", temp_db).reserved_inr == 22000.0
+        chg = client.post(f"/api/cards/{c2.virtual_card.card_id}/charge", json={"merchant_name": "RunPod Cloud", "merchant_mcc": "CLOUD", "amount_inr": 10000.0}).json()
+        assert chg["approved"] is True and chg["vault_balance_inr"] == 1830000.0 and ledger.get_agent("agent-devops", temp_db).reserved_inr == 12000.0
+        with ledger.get_conn(temp_db) as conn:
+            conn.execute("UPDATE card_holds SET expires_at = '2000-01-01T00:00:00+00:00' WHERE card_id = ?", (c3.virtual_card.card_id,))
+        reap = client.post("/api/holds/reap").json()
+        assert reap["reaped_count"] == 1 and reap["vault_reserved_inr"] == 0.0 and ledger.get_virtual_card(c3.virtual_card.card_id, temp_db).status == "EXPIRED"
+        holds = client.get("/api/holds").json()["holds"]
+        assert {h["status"] for h in holds} == {"RELEASED", "CAPTURED", "EXPIRED"}
+
+    mcp_m = handle_mcp_rpc({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "request_scoped_card", "arguments": {"agent_id": "agent-procurement", "merchant_name": "DataPulse", "merchant_domain": "datapulse.ai", "merchant_mcc": "DATA", "amount_inr": 3000.0}}}, temp_db)
+    mcp_cid = mcp_m["result"]["structuredContent"]["virtual_card"]["card_id"]
+    mcp_v = handle_mcp_rpc({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "void_ephemeral_card", "arguments": {"card_id": mcp_cid}}}, temp_db)
+    assert mcp_v["result"]["structuredContent"]["voided"] is True and mcp_v["result"]["structuredContent"]["released_inr"] == 3000.0
+    assert ledger.list_ledger_entries(db_path=temp_db)["balanced"] is True
+
+
+def test_anti_structuring_smurfing_detection(temp_db):
+    for amt in (5500.0, 5600.0):
+        assert firewall.evaluate_spend_request(SpendRequest(agent_id="agent-devops", merchant_name="RunPod Cloud", merchant_domain="runpod.io", merchant_mcc="CLOUD", amount_inr=amt), db_path=temp_db).decision == "MINTED"
+    blk = firewall.evaluate_spend_request(SpendRequest(agent_id="agent-devops", merchant_name="RunPod Cloud", merchant_domain="runpod.io", merchant_mcc="CLOUD", amount_inr=5700.0), db_path=temp_db)
+    assert blk.decision == "BLOCKED" and blk.budget.structuring_detected is True and blk.budget.retry_loop_detected is False
+    assert blk.budget.window_spend_inr == 16800.0 and ledger.get_agent("agent-devops", temp_db).status == "PAUSED"
+    assert ledger.verify_audit_log_chain(temp_db)["valid"] is True

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Iterator
 from uuid import uuid4
 
-from .core import AgentAccount, AuditEvent, IntentMandate, MasterVault, PasskeyChallenge, VirtualCard, create_intent_mandate, get_settings
+from .core import AgentAccount, AuditEvent, CartMandate, HoldRecord, IntentMandate, MasterVault, PasskeyChallenge, PaymentMandate, VirtualCard, create_intent_mandate, get_settings
 
 DEFAULT_VAULT_ID, DEFAULT_VAULT_NAME, DEFAULT_VAULT_BALANCE = "vault_acme_01", "Acme AI Labs — Operating Vault", 1840000.0
 _GENESIS_HASH, _LOCAL = "0" * 64, threading.local()
@@ -25,6 +25,9 @@ CREATE TABLE IF NOT EXISTS transactions (tx_id TEXT PRIMARY KEY, card_id TEXT NO
 CREATE TABLE IF NOT EXISTS audit_events (seq_id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE NOT NULL, trace_id TEXT NOT NULL, agent_id TEXT NOT NULL, event_type TEXT NOT NULL, decision TEXT NOT NULL, summary TEXT NOT NULL, metadata_json TEXT NOT NULL, prev_hash TEXT NOT NULL, event_hash TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS ledger_entries (seq_id INTEGER PRIMARY KEY AUTOINCREMENT, entry_id TEXT UNIQUE NOT NULL, tx_id TEXT NOT NULL, account_id TEXT NOT NULL, direction TEXT NOT NULL, amount_paise INTEGER NOT NULL, currency TEXT NOT NULL DEFAULT 'INR', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS idempotency_keys (agent_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, response_json TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (agent_id, idempotency_key));
+CREATE TABLE IF NOT EXISTS card_holds (hold_id TEXT PRIMARY KEY, card_id TEXT UNIQUE NOT NULL, agent_id TEXT NOT NULL, amount_paise INTEGER NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, resolved_at TEXT);
+CREATE INDEX IF NOT EXISTS idx_holds_status ON card_holds(status, agent_id, expires_at);
+CREATE INDEX IF NOT EXISTS idx_spend_hist_agent_ts ON spend_history(agent_id, created_at);
 """
 
 
@@ -84,24 +87,61 @@ def init_and_seed_db(db_path: str | None = None) -> None:
 def reset_demo_state(db_path: str | None = None) -> None:
     init_schema(db_path)
     with get_conn(db_path) as conn:
-        for t in ("audit_events", "ledger_entries", "idempotency_keys", "transactions", "spend_history", "passkey_challenges", "virtual_cards", "mandates", "agent_accounts", "master_vault"):
+        for t in ("audit_events", "ledger_entries", "idempotency_keys", "transactions", "spend_history", "passkey_challenges", "card_holds", "virtual_cards", "mandates", "agent_accounts", "master_vault"):
             conn.execute(f"DELETE FROM {t}")
         _seed(conn)
 
 
-def _row_agent(r: sqlite3.Row) -> AgentAccount:
-    return AgentAccount(agent_id=r["agent_id"], name=r["name"], role=r["role"], status=r["status"], daily_limit_inr=float(r["daily_limit_inr"]), spent_today_inr=float(r["spent_today_inr"]), allowed_mccs=json.loads(r["allowed_mccs_json"]), intent_mandate_id=r["intent_mandate_id"])
+def _insert_double_entry(conn: sqlite3.Connection, tx_id: str, debit_acc: str, credit_acc: str, paise: int, ts: str) -> None:
+    conn.execute("INSERT INTO ledger_entries (entry_id, tx_id, account_id, direction, amount_paise, currency, created_at) VALUES (?, ?, ?, 'DEBIT', ?, 'INR', ?)", (f"le_{uuid4().hex[:10]}", tx_id, debit_acc, paise, ts))
+    conn.execute("INSERT INTO ledger_entries (entry_id, tx_id, account_id, direction, amount_paise, currency, created_at) VALUES (?, ?, ?, 'CREDIT', ?, 'INR', ?)", (f"le_{uuid4().hex[:10]}", tx_id, credit_acc, paise, ts))
+
+def _reap_expired_holds(conn: sqlite3.Connection, now_iso: str | None = None) -> int:
+    ts = now_iso or datetime.now(timezone.utc).isoformat()
+    rows = conn.execute("SELECT hold_id, card_id, amount_paise FROM card_holds WHERE status = 'HELD' AND expires_at < ?", (ts,)).fetchall()
+    if not rows: return 0
+    reaped = 0
+    for r in rows:
+        if conn.execute("UPDATE card_holds SET status = 'EXPIRED', resolved_at = ? WHERE hold_id = ? AND status = 'HELD'", (ts, r["hold_id"])).rowcount == 1:
+            vc = conn.execute("SELECT payload_json FROM virtual_cards WHERE card_id = ? AND status = 'ACTIVE'", (r["card_id"],)).fetchone()
+            if vc:
+                c = VirtualCard.model_validate_json(vc["payload_json"]).model_copy(update={"status": "EXPIRED"})
+                conn.execute("UPDATE virtual_cards SET payload_json = ?, status = 'EXPIRED' WHERE card_id = ? AND status = 'ACTIVE'", (c.model_dump_json(), c.card_id))
+            _insert_double_entry(conn, f"exp_{r['card_id']}", f"hold:{r['card_id']}", DEFAULT_VAULT_ID, int(r["amount_paise"]), ts)
+            reaped += 1
+    return reaped
+
+def _reserved_map(conn: sqlite3.Connection) -> tuple[float, dict[str, float]]:
+    _reap_expired_holds(conn)
+    rows = conn.execute("SELECT agent_id, COALESCE(SUM(amount_paise), 0) AS p FROM card_holds WHERE status = 'HELD' GROUP BY agent_id").fetchall()
+    return round(sum(int(r["p"]) for r in rows) / 100.0, 2), {r["agent_id"]: round(int(r["p"]) / 100.0, 2) for r in rows}
+
+def reap_expired_holds(db_path: str | None = None) -> dict:
+    with get_conn(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        n = _reap_expired_holds(conn)
+        res_p = int(conn.execute("SELECT COALESCE(SUM(amount_paise), 0) FROM card_holds WHERE status = 'HELD'").fetchone()[0])
+    return {"reaped_count": n, "vault_reserved_inr": round(res_p / 100.0, 2)}
+
+def _row_agent(r: sqlite3.Row, reserved_inr: float = 0.0) -> AgentAccount:
+    return AgentAccount(agent_id=r["agent_id"], name=r["name"], role=r["role"], status=r["status"], daily_limit_inr=float(r["daily_limit_inr"]), spent_today_inr=float(r["spent_today_inr"]), reserved_inr=reserved_inr, allowed_mccs=json.loads(r["allowed_mccs_json"]), intent_mandate_id=r["intent_mandate_id"])
 
 def get_vault(db_path: str | None = None) -> MasterVault:
-    with get_conn(db_path) as conn: r = conn.execute("SELECT * FROM master_vault LIMIT 1").fetchone()
-    return MasterVault(vault_id=r["vault_id"], name=r["name"], balance_inr=round(float(r["balance_inr"]), 2), currency=r["currency"])
+    with get_conn(db_path) as conn:
+        vault_res, _ = _reserved_map(conn)
+        r = conn.execute("SELECT * FROM master_vault LIMIT 1").fetchone()
+    return MasterVault(vault_id=r["vault_id"], name=r["name"], balance_inr=round(float(r["balance_inr"]), 2), reserved_inr=vault_res, currency=r["currency"])
 
 def list_agents(db_path: str | None = None) -> list[AgentAccount]:
-    with get_conn(db_path) as conn: return [_row_agent(r) for r in conn.execute("SELECT * FROM agent_accounts ORDER BY agent_id").fetchall()]
+    with get_conn(db_path) as conn:
+        _, by_agent = _reserved_map(conn)
+        return [_row_agent(r, by_agent.get(r["agent_id"], 0.0)) for r in conn.execute("SELECT * FROM agent_accounts ORDER BY agent_id").fetchall()]
 
 def get_agent(agent_id: str, db_path: str | None = None) -> AgentAccount | None:
-    with get_conn(db_path) as conn: r = conn.execute("SELECT * FROM agent_accounts WHERE agent_id = ?", (agent_id,)).fetchone()
-    return _row_agent(r) if r else None
+    with get_conn(db_path) as conn:
+        _, by_agent = _reserved_map(conn)
+        r = conn.execute("SELECT * FROM agent_accounts WHERE agent_id = ?", (agent_id,)).fetchone()
+    return _row_agent(r, by_agent.get(agent_id, 0.0)) if r else None
 
 def set_agent_status(agent_id: str, status: str, db_path: str | None = None) -> AgentAccount | None:
     with get_conn(db_path) as conn: conn.execute("UPDATE agent_accounts SET status = ? WHERE agent_id = ?", (status, agent_id))
@@ -137,11 +177,60 @@ def _check_expiry(conn: sqlite3.Connection, raw_json: str) -> VirtualCard:
 
 def get_virtual_card(card_id: str, db_path: str | None = None) -> VirtualCard | None:
     with get_conn(db_path) as conn:
+        _reap_expired_holds(conn)
         r = conn.execute("SELECT payload_json FROM virtual_cards WHERE card_id = ?", (card_id,)).fetchone()
         return _check_expiry(conn, r["payload_json"]) if r else None
 
 def list_virtual_cards(limit: int = 25, db_path: str | None = None) -> list[VirtualCard]:
-    with get_conn(db_path) as conn: return [_check_expiry(conn, r["payload_json"]) for r in conn.execute("SELECT payload_json FROM virtual_cards ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()]
+    with get_conn(db_path) as conn:
+        _reap_expired_holds(conn)
+        return [_check_expiry(conn, r["payload_json"]) for r in conn.execute("SELECT payload_json FROM virtual_cards ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()]
+
+def mint_card_with_hold_atomic(cm: CartMandate, pm: PaymentMandate, card: VirtualCard, db_path: str | None = None) -> tuple[bool, str]:
+    ts, amt_paise = datetime.now(timezone.utc).isoformat(), int(round(card.exact_amount_inr * 100))
+    with get_conn(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        _reap_expired_holds(conn, ts)
+        ag = conn.execute("SELECT status, daily_limit_inr, spent_today_inr FROM agent_accounts WHERE agent_id = ?", (card.agent_id,)).fetchone()
+        v = conn.execute("SELECT balance_inr FROM master_vault WHERE vault_id = ?", (DEFAULT_VAULT_ID,)).fetchone()
+        ag_res = int(conn.execute("SELECT COALESCE(SUM(amount_paise), 0) FROM card_holds WHERE agent_id = ? AND status = 'HELD'", (card.agent_id,)).fetchone()[0]) / 100.0
+        v_res = int(conn.execute("SELECT COALESCE(SUM(amount_paise), 0) FROM card_holds WHERE status = 'HELD'").fetchone()[0]) / 100.0
+        if not ag or ag["status"] != "ACTIVE" or (float(ag["daily_limit_inr"]) - float(ag["spent_today_inr"]) - ag_res) + 1e-6 < card.exact_amount_inr:
+            conn.rollback(); return False, "RESERVATION_EXCEEDS_DAILY_LIMIT"
+        if not v or (float(v["balance_inr"]) - v_res) + 1e-6 < card.exact_amount_inr:
+            conn.rollback(); return False, "RESERVATION_EXCEEDS_VAULT_FUNDS"
+        conn.execute("INSERT OR REPLACE INTO mandates VALUES (?, 'CART', ?, ?, ?)", (cm.cart_id, card.agent_id, cm.model_dump_json(), cm.issued_at))
+        conn.execute("INSERT OR REPLACE INTO mandates VALUES (?, 'PAYMENT', ?, ?, ?)", (pm.payment_mandate_id, card.agent_id, pm.model_dump_json(), pm.issued_at))
+        conn.execute("INSERT OR REPLACE INTO virtual_cards VALUES (?, ?, ?, ?, ?, ?)", (card.card_id, card.agent_id, card.model_dump_json(), card.status, card.created_at, card.expires_at))
+        conn.execute("INSERT INTO card_holds VALUES (?, ?, ?, ?, 'HELD', ?, ?, NULL)", (f"hold_{uuid4().hex[:10]}", card.card_id, card.agent_id, amt_paise, card.created_at, card.expires_at))
+        _insert_double_entry(conn, f"hold_{card.card_id}", DEFAULT_VAULT_ID, f"hold:{card.card_id}", amt_paise, ts)
+    return True, "HELD"
+
+def void_card_hold_atomic(card_id: str, db_path: str | None = None) -> tuple[bool, str, float, float, str, str]:
+    ts = datetime.now(timezone.utc).isoformat()
+    with get_conn(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        _reap_expired_holds(conn, ts)
+        r = conn.execute("SELECT payload_json FROM virtual_cards WHERE card_id = ?", (card_id,)).fetchone()
+        if not r: raise ValueError(f"Virtual card '{card_id}' not found")
+        card = VirtualCard.model_validate_json(r["payload_json"])
+        h = conn.execute("SELECT hold_id, amount_paise, status FROM card_holds WHERE card_id = ?", (card_id,)).fetchone()
+        if card.status != "ACTIVE" or not h or h["status"] != "HELD":
+            v_res = round(int(conn.execute("SELECT COALESCE(SUM(amount_paise), 0) FROM card_holds WHERE status = 'HELD'").fetchone()[0]) / 100.0, 2)
+            return False, card.status, 0.0, v_res, f"Card is {card.status} and cannot be voided.", card.agent_id
+        voided_card = card.model_copy(update={"status": "VOIDED"})
+        conn.execute("UPDATE virtual_cards SET payload_json = ?, status = 'VOIDED' WHERE card_id = ?", (voided_card.model_dump_json(), card_id))
+        conn.execute("UPDATE card_holds SET status = 'RELEASED', resolved_at = ? WHERE hold_id = ?", (ts, h["hold_id"]))
+        _insert_double_entry(conn, f"void_{card_id}", f"hold:{card_id}", DEFAULT_VAULT_ID, int(h["amount_paise"]), ts)
+        v_res = round(int(conn.execute("SELECT COALESCE(SUM(amount_paise), 0) FROM card_holds WHERE status = 'HELD'").fetchone()[0]) / 100.0, 2)
+        rel_inr = round(int(h["amount_paise"]) / 100.0, 2)
+    return True, "VOIDED", rel_inr, v_res, f"Voided card *{card.pan[-4:]} and released INR {rel_inr:,.2f} hold.", card.agent_id
+
+def list_holds(limit: int = 50, status: str | None = None, db_path: str | None = None) -> list[HoldRecord]:
+    with get_conn(db_path) as conn:
+        _reap_expired_holds(conn)
+        rows = conn.execute("SELECT * FROM card_holds WHERE status = ? ORDER BY created_at DESC LIMIT ?", (status, limit)).fetchall() if status else conn.execute("SELECT * FROM card_holds ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+        return [HoldRecord(**dict(r)) for r in rows]
 
 def get_idempotent_evaluation(agent_id: str, key: str, db_path: str | None = None) -> str | None:
     with get_conn(db_path) as conn: r = conn.execute("SELECT response_json FROM idempotency_keys WHERE agent_id = ? AND idempotency_key = ?", (agent_id, key)).fetchone()
@@ -153,17 +242,24 @@ def save_idempotent_evaluation(agent_id: str, key: str, resp_json: str, db_path:
 
 def settle_card_atomic(card: VirtualCard, amount_inr: float, db_path: str | None = None) -> tuple[bool, str, MasterVault | None]:
     ts, amt = datetime.now(timezone.utc).isoformat(), round(float(amount_inr), 2)
-    paise, tx_id = int(round(amt * 100)), f"tx_{uuid4().hex[:10]}"
+    paise, tx_id, merch_acc = int(round(amt * 100)), f"tx_{uuid4().hex[:10]}", f"merchant:{card.merchant_name.strip().lower()}"
     with get_conn(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE;")
+        hold = conn.execute("SELECT amount_paise FROM card_holds WHERE card_id = ? AND status = 'HELD'", (card.card_id,)).fetchone()
         if conn.execute("UPDATE virtual_cards SET payload_json = ?, status = ? WHERE card_id = ? AND status = 'ACTIVE'", (card.model_dump_json(), card.status, card.card_id)).rowcount != 1:
             conn.rollback(); return False, "CARD_ALREADY_SETTLED_OR_CONFLICT", None
         if conn.execute("UPDATE master_vault SET balance_inr = ROUND(balance_inr - ?, 2) WHERE vault_id = ? AND balance_inr >= ?", (amt, DEFAULT_VAULT_ID, amt)).rowcount != 1:
             conn.rollback(); return False, "INSUFFICIENT_VAULT_FUNDS", None
         conn.execute("UPDATE agent_accounts SET spent_today_inr = ROUND(spent_today_inr + ?, 2) WHERE agent_id = ?", (amt, card.agent_id))
         conn.execute("INSERT INTO transactions VALUES (?, ?, ?, ?, ?, ?, ?)", (tx_id, card.card_id, card.agent_id, card.merchant_name, card.merchant_mcc, amt, ts))
-        conn.execute("INSERT INTO ledger_entries (entry_id, tx_id, account_id, direction, amount_paise, currency, created_at) VALUES (?, ?, ?, 'DEBIT', ?, 'INR', ?)", (f"le_{uuid4().hex[:10]}", tx_id, DEFAULT_VAULT_ID, paise, ts))
-        conn.execute("INSERT INTO ledger_entries (entry_id, tx_id, account_id, direction, amount_paise, currency, created_at) VALUES (?, ?, ?, 'CREDIT', ?, 'INR', ?)", (f"le_{uuid4().hex[:10]}", tx_id, f"merchant:{card.merchant_name.strip().lower()}", paise, ts))
+        if hold:
+            held_p = int(hold["amount_paise"])
+            conn.execute("UPDATE card_holds SET status = 'CAPTURED', resolved_at = ? WHERE card_id = ? AND status = 'HELD'", (ts, card.card_id))
+            _insert_double_entry(conn, tx_id, f"hold:{card.card_id}", merch_acc, min(paise, held_p), ts)
+            if paise > held_p: _insert_double_entry(conn, tx_id, DEFAULT_VAULT_ID, merch_acc, paise - held_p, ts)
+            elif paise < held_p: _insert_double_entry(conn, tx_id, f"hold:{card.card_id}", DEFAULT_VAULT_ID, held_p - paise, ts)
+        else:
+            _insert_double_entry(conn, tx_id, DEFAULT_VAULT_ID, merch_acc, paise, ts)
     return True, "SETTLED", get_vault(db_path)
 
 
@@ -183,12 +279,18 @@ def get_passkey_challenge(cid: str, db_path: str | None = None) -> PasskeyChalle
 def list_passkeys(db_path: str | None = None) -> list[PasskeyChallenge]:
     with get_conn(db_path) as conn: return [PasskeyChallenge.model_validate_json(r["payload_json"]) for r in conn.execute("SELECT payload_json FROM passkey_challenges ORDER BY created_at DESC LIMIT 20").fetchall()]
 
-def record_spend_attempt_for_loop_check(agent_id: str, merchant_name: str, amount_inr: float, db_path: str | None = None) -> int:
+def record_and_check_velocity(agent_id: str, merchant_name: str, amount_inr: float, db_path: str | None = None) -> tuple[int, int, float, int, float]:
     now = datetime.now(timezone.utc)
-    cutoff, m, amt = (now - timedelta(seconds=60)).isoformat(), merchant_name.strip().lower(), round(float(amount_inr), 2)
+    cut60, cut300, m, amt = (now - timedelta(seconds=60)).isoformat(), (now - timedelta(seconds=300)).isoformat(), merchant_name.strip().lower(), round(float(amount_inr), 2)
     with get_conn(db_path) as conn:
         conn.execute("INSERT INTO spend_history (agent_id, merchant_name, amount_inr, created_at) VALUES (?, ?, ?, ?)", (agent_id, m, amt, now.isoformat()))
-        return int(conn.execute("SELECT COUNT(*) FROM spend_history WHERE agent_id = ? AND merchant_name = ? AND amount_inr = ? AND created_at >= ?", (agent_id, m, amt, cutoff)).fetchone()[0])
+        dup = int(conn.execute("SELECT COUNT(*) FROM spend_history WHERE agent_id = ? AND merchant_name = ? AND amount_inr = ? AND created_at >= ?", (agent_id, m, amt, cut60)).fetchone()[0])
+        mr = conn.execute("SELECT COUNT(*) AS c, COALESCE(SUM(amount_inr), 0.0) AS s FROM spend_history WHERE agent_id = ? AND merchant_name = ? AND created_at >= ?", (agent_id, m, cut300)).fetchone()
+        ar = conn.execute("SELECT COUNT(*) AS c, COALESCE(SUM(amount_inr), 0.0) AS s FROM spend_history WHERE agent_id = ? AND created_at >= ?", (agent_id, cut300)).fetchone()
+        return dup, int(mr["c"]), round(float(mr["s"]), 2), int(ar["c"]), round(float(ar["s"]), 2)
+
+def record_spend_attempt_for_loop_check(agent_id: str, merchant_name: str, amount_inr: float, db_path: str | None = None) -> int:
+    return record_and_check_velocity(agent_id, merchant_name, amount_inr, db_path)[0]
 
 def record_audit_event(trace_id: str, agent_id: str, event_type: str, decision: str, summary: str, metadata: dict | None = None, db_path: str | None = None) -> AuditEvent:
     ev = AuditEvent(event_id=f"evt_{uuid4().hex[:8]}", trace_id=trace_id, agent_id=agent_id, event_type=event_type, decision=decision, summary=summary, metadata=metadata or {}, created_at=datetime.now(timezone.utc).isoformat())

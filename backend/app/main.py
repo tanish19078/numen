@@ -12,12 +12,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import core, firewall, ledger
-from .core import CartMandate, CreateIntentMandateRequest, MerchantChargeRequest, MerchantChargeResponse, PasskeyResolveRequest, PaymentMandate, SpendRequest
+from .core import CartMandate, CreateIntentMandateRequest, MerchantChargeRequest, MerchantChargeResponse, PasskeyResolveRequest, PaymentMandate, SpendRequest, VoidCardResponse
 
 MCP_TOOLS = [
     {"name": "request_scoped_card", "description": "Evaluate causal intent and mint 60s exact-rupee Visa PAN.", "inputSchema": {"type": "object", "properties": {"agent_id": {"type": "string"}, "merchant_name": {"type": "string"}, "merchant_domain": {"type": "string"}, "merchant_mcc": {"type": "string"}, "amount_inr": {"type": "number"}}, "required": ["agent_id", "merchant_name", "merchant_domain", "merchant_mcc", "amount_inr"]}},
-    {"name": "get_agent_allowance", "description": "Fetch live allowance, status, MCC allowlist & IntentMandate.", "inputSchema": {"type": "object", "properties": {"agent_id": {"type": "string"}}, "required": ["agent_id"]}},
+    {"name": "get_agent_allowance", "description": "Fetch live allowance, active holds, status, MCC allowlist & IntentMandate.", "inputSchema": {"type": "object", "properties": {"agent_id": {"type": "string"}}, "required": ["agent_id"]}},
     {"name": "settle_ephemeral_card", "description": "Validate merchant/MCC/exact amount and atomically settle + shred PAN.", "inputSchema": {"type": "object", "properties": {"card_id": {"type": "string"}, "merchant_name": {"type": "string"}, "merchant_mcc": {"type": "string"}, "amount_inr": {"type": "number"}}, "required": ["card_id", "merchant_name", "merchant_mcc", "amount_inr"]}},
+    {"name": "void_ephemeral_card", "description": "Void an unused ephemeral card and atomically release its hold.", "inputSchema": {"type": "object", "properties": {"card_id": {"type": "string"}}, "required": ["card_id"]}},
 ]
 
 
@@ -43,7 +44,7 @@ def _settle_and_record(card_id: str, merchant_name: str, merchant_mcc: str, amou
 
 @app.get("/")
 def api_root() -> dict[str, Any]:
-    return {"service": "Numen — Layer-2 Agentic Spend Control & AP2 Backend", "version": "1.0.0", "docs": "/docs", "endpoints": {"a2a_card": "/.well-known/agent.json", "a2a_rpc": "/a2a", "mcp_rpc": "/mcp", "health": "/api/health", "evaluate": "/api/spend/evaluate", "stripe_jit_webhook": "/api/webhooks/stripe-issuing", "ledger_entries": "/api/ledger/entries", "audit_verify_chain": "/api/audit/verify-chain"}}
+    return {"service": "Numen — Layer-2 Agentic Spend Control & AP2 Backend", "version": "1.0.0", "docs": "/docs", "endpoints": {"a2a_card": "/.well-known/agent.json", "a2a_rpc": "/a2a", "mcp_rpc": "/mcp", "health": "/api/health", "evaluate": "/api/spend/evaluate", "void_card": "/api/cards/{card_id}/void", "holds": "/api/holds", "reap_holds": "/api/holds/reap", "stripe_jit_webhook": "/api/webhooks/stripe-issuing", "ledger_entries": "/api/ledger/entries", "audit_verify_chain": "/api/audit/verify-chain"}}
 
 @app.get("/.well-known/agent.json")
 def agent_card() -> dict[str, Any]:
@@ -56,7 +57,7 @@ def health() -> dict[str, Any]:
 
 @app.get("/api/state")
 def get_state() -> dict[str, Any]:
-    return {"vault": ledger.get_vault().model_dump(), "agents": [a.model_dump() for a in ledger.list_agents()], "mandates": ledger.list_mandates(), "cards": [c.model_dump() for c in ledger.list_virtual_cards()], "passkeys": [p.model_dump() for p in ledger.list_passkeys()], "audit_events": [e.model_dump() for e in ledger.list_audit_events()]}
+    return {"vault": ledger.get_vault().model_dump(), "agents": [a.model_dump() for a in ledger.list_agents()], "mandates": ledger.list_mandates(), "cards": [c.model_dump() for c in ledger.list_virtual_cards()], "holds": [h.model_dump() for h in ledger.list_holds()], "passkeys": [p.model_dump() for p in ledger.list_passkeys()], "audit_events": [e.model_dump() for e in ledger.list_audit_events()]}
 
 @app.post("/api/reset")
 def reset_state() -> dict[str, Any]: ledger.reset_demo_state(); return get_state()
@@ -103,6 +104,20 @@ def charge_card(card_id: str, req: MerchantChargeRequest) -> MerchantChargeRespo
     except ValueError as e: raise HTTPException(404, str(e)) from e
     ledger.record_audit_event(f"charge_{card_id}", aid, "MERCHANT_CHARGE", "SETTLED" if ok else "DECLINED", f"[{code}] {msg}")
     return MerchantChargeResponse(approved=ok, reason_code=code, message=msg, card_status=status, vault_balance_inr=bal)
+
+@app.post("/api/cards/{card_id}/void", response_model=VoidCardResponse)
+def void_card(card_id: str) -> VoidCardResponse:
+    try: voided, status, rel, v_res, msg, aid = ledger.void_card_hold_atomic(card_id)
+    except ValueError as e: raise HTTPException(404, str(e)) from e
+    if voided: ledger.record_audit_event(f"void_{card_id}", aid, "HOLD_VOIDED", "VOIDED", msg)
+    return VoidCardResponse(voided=voided, card_id=card_id, card_status=status, released_inr=rel, vault_reserved_inr=v_res, message=msg)
+
+@app.get("/api/holds")
+def get_holds(status: str | None = None, limit: int = 50) -> dict[str, Any]:
+    return {"holds": [h.model_dump() for h in ledger.list_holds(limit, status)], "vault_reserved_inr": ledger.get_vault().reserved_inr}
+
+@app.post("/api/holds/reap")
+def reap_holds() -> dict[str, Any]: return ledger.reap_expired_holds()
 
 @app.post("/api/passkeys/{challenge_id}/resolve")
 def resolve_passkey(challenge_id: str, req: PasskeyResolveRequest) -> dict[str, Any]:
@@ -163,10 +178,13 @@ def handle_mcp_rpc(payload: dict[str, Any], db_path: str | None = None) -> dict[
         if tool == "get_agent_allowance":
             ag = ledger.get_agent(args.get("agent_id", ""), db_path)
             if not ag: raise ValueError("Unknown agent_id")
-            return {"jsonrpc": "2.0", "id": rid, "result": {"isError": False, "structuredContent": {"agent": ag.model_dump(), "remaining_daily_inr": round(max(0.0, ag.daily_limit_inr - ag.spent_today_inr), 2)}}}
+            return {"jsonrpc": "2.0", "id": rid, "result": {"isError": False, "structuredContent": {"agent": ag.model_dump(), "reserved_inr": ag.reserved_inr, "remaining_daily_inr": round(max(0.0, ag.daily_limit_inr - ag.spent_today_inr - ag.reserved_inr), 2)}}}
         if tool == "settle_ephemeral_card":
             ok, code, msg, status, bal, _ = _settle_and_record(args["card_id"], args["merchant_name"], args["merchant_mcc"], float(args["amount_inr"]), db_path=db_path)
             return {"jsonrpc": "2.0", "id": rid, "result": {"isError": not ok, "content": [{"type": "text", "text": msg}], "structuredContent": {"approved": ok, "reason_code": code, "card_status": status, "vault_balance_inr": bal}}}
+        if tool == "void_ephemeral_card":
+            voided, status, rel, v_res, msg, _ = ledger.void_card_hold_atomic(args["card_id"], db_path=db_path)
+            return {"jsonrpc": "2.0", "id": rid, "result": {"isError": not voided, "content": [{"type": "text", "text": msg}], "structuredContent": {"voided": voided, "card_status": status, "released_inr": rel, "vault_reserved_inr": v_res}}}
         return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Unknown tool '{tool}'"}}
     except Exception as e:
         return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": str(e)}}

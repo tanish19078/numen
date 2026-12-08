@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 from pydantic import BaseModel, Field
 
 AgentStatus = Literal["ACTIVE", "PAUSED"]
-CardStatus = Literal["ACTIVE", "SETTLED", "EXPIRED", "SHREDDED"]
+CardStatus = Literal["ACTIVE", "SETTLED", "EXPIRED", "SHREDDED", "VOIDED"]
 DecisionKind = Literal["MINTED", "BLOCKED", "PASSKEY_REQUIRED"]
 PasskeyStatus = Literal["PENDING", "APPROVED", "DENIED"]
 _SIG_FIELDS = frozenset({"canonical_hash", "signature_b64", "public_key_b64"})
@@ -55,11 +55,11 @@ def get_settings() -> Settings:
 
 
 class MasterVault(BaseModel):
-    vault_id: str; name: str; balance_inr: float; currency: str = "INR"
+    vault_id: str; name: str; balance_inr: float; reserved_inr: float = 0.0; currency: str = "INR"
 
 class AgentAccount(BaseModel):
     agent_id: str; name: str; role: str; status: AgentStatus
-    daily_limit_inr: float; spent_today_inr: float; allowed_mccs: list[str]; intent_mandate_id: str
+    daily_limit_inr: float; spent_today_inr: float; reserved_inr: float = 0.0; allowed_mccs: list[str]; intent_mandate_id: str
 
 class IntentMandate(BaseModel):
     mandate_id: str; agent_id: str; issuer: str; natural_language_intent: str
@@ -99,7 +99,8 @@ class FinePrintResult(BaseModel):
     clauses_flagged: list[str] = Field(default_factory=list); severity: Literal["NONE", "REVIEW", "CRITICAL"] = "NONE"
 
 class BudgetCheckResult(BaseModel):
-    passed: bool; reason: str; retry_loop_detected: bool = False; remaining_allowance_inr: float
+    passed: bool; reason: str; retry_loop_detected: bool = False; structuring_detected: bool = False
+    remaining_allowance_inr: float; reserved_inr: float = 0.0; window_spend_inr: float = 0.0
 
 class CaMeLProvenanceResult(BaseModel):
     privileged_mandate_id: str; tainted_inputs: list[str] = Field(default_factory=list)
@@ -132,6 +133,13 @@ class MerchantChargeRequest(BaseModel):
 
 class MerchantChargeResponse(BaseModel):
     approved: bool; reason_code: str; message: str; card_status: CardStatus; vault_balance_inr: float
+
+class HoldRecord(BaseModel):
+    hold_id: str; card_id: str; agent_id: str; amount_paise: int
+    status: Literal["HELD", "CAPTURED", "RELEASED", "EXPIRED"]; created_at: str; expires_at: str; resolved_at: str | None = None
+
+class VoidCardResponse(BaseModel):
+    voided: bool; card_id: str; card_status: CardStatus; released_inr: float; vault_reserved_inr: float; message: str
 
 class PasskeyResolveRequest(BaseModel):
     action: Literal["approve", "deny"]
