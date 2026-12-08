@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib, json, sqlite3, threading
+import hashlib, json, secrets, sqlite3, threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS audit_events (seq_id INTEGER PRIMARY KEY AUTOINCREMEN
 CREATE TABLE IF NOT EXISTS ledger_entries (seq_id INTEGER PRIMARY KEY AUTOINCREMENT, entry_id TEXT UNIQUE NOT NULL, tx_id TEXT NOT NULL, account_id TEXT NOT NULL, direction TEXT NOT NULL, amount_paise INTEGER NOT NULL, currency TEXT NOT NULL DEFAULT 'INR', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS idempotency_keys (agent_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, response_json TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (agent_id, idempotency_key));
 CREATE TABLE IF NOT EXISTS card_holds (hold_id TEXT PRIMARY KEY, card_id TEXT UNIQUE NOT NULL, agent_id TEXT NOT NULL, amount_paise INTEGER NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, resolved_at TEXT);
+CREATE TABLE IF NOT EXISTS agent_keys (key_hash TEXT PRIMARY KEY, key_prefix TEXT NOT NULL, agent_id TEXT NOT NULL, label TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_holds_status ON card_holds(status, agent_id, expires_at);
 CREATE INDEX IF NOT EXISTS idx_spend_hist_agent_ts ON spend_history(agent_id, created_at);
 """
@@ -99,7 +100,7 @@ def reset_demo_state(db_path: str | None = None) -> None:
     init_schema(db_path)
     _NEXT_EXPIRY.pop(_resolve_path(db_path), None)
     with get_conn(db_path) as conn:
-        for t in ("audit_events", "ledger_entries", "idempotency_keys", "transactions", "spend_history", "passkey_challenges", "card_holds", "virtual_cards", "mandates", "agent_accounts", "master_vault"):
+        for t in ("audit_events", "ledger_entries", "idempotency_keys", "transactions", "spend_history", "passkey_challenges", "card_holds", "agent_keys", "virtual_cards", "mandates", "agent_accounts", "master_vault"):
             conn.execute(f"DELETE FROM {t}")
         _seed(conn)
 
@@ -355,3 +356,17 @@ def verify_audit_log_chain(db_path: str | None = None) -> dict:
 def list_audit_events(limit: int = 40, db_path: str | None = None) -> list[AuditEvent]:
     with get_conn(db_path) as conn:
         return [AuditEvent(event_id=r["event_id"], trace_id=r["trace_id"], agent_id=r["agent_id"], event_type=r["event_type"], decision=r["decision"], summary=r["summary"], metadata=json.loads(r["metadata_json"]), created_at=r["created_at"]) for r in conn.execute("SELECT * FROM audit_events ORDER BY seq_id DESC LIMIT ?", (limit,)).fetchall()]
+
+def issue_agent_api_key(agent_id: str, label: str = "default", db_path: str | None = None) -> dict:
+    raw = f"nmn_{secrets.token_urlsafe(24)}"
+    kh, ts = hashlib.sha256(raw.encode("utf-8")).hexdigest(), datetime.now(timezone.utc).isoformat()
+    with get_conn(db_path) as conn:
+        conn.execute("INSERT INTO agent_keys VALUES (?, ?, ?, ?, 0, ?)", (kh, raw[:12], agent_id, label, ts))
+    return {"api_key": raw, "key_prefix": raw[:12], "agent_id": agent_id, "label": label, "created_at": ts}
+
+def verify_agent_api_key(raw_key: str, db_path: str | None = None) -> dict | None:
+    if not raw_key: return None
+    kh = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+    with get_conn(db_path) as conn:
+        r = conn.execute("SELECT agent_id, label, key_prefix FROM agent_keys WHERE key_hash = ? AND revoked = 0", (kh,)).fetchone()
+    return dict(r) if r else None

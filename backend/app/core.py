@@ -27,7 +27,7 @@ _SIG_FIELDS = frozenset({"canonical_hash", "signature_b64", "public_key_b64"})
 class Settings:
     gemini_api_key: str; gemini_flash_model: str; gemini_pro_model: str; db_path: str
     card_ttl_seconds: int; drift_threshold: float; hmac_secret: str
-    signing_seed_hex: str; stripe_webhook_secret: str; require_dom_attestation: bool
+    signing_seed_hex: str; stripe_webhook_secret: str; require_dom_attestation: bool; require_auth: bool = False
 
 
 @lru_cache(maxsize=1)
@@ -51,6 +51,7 @@ def get_settings() -> Settings:
         signing_seed_hex=os.getenv("NUMEN_SIGNING_SEED_HEX", "").strip(),
         stripe_webhook_secret=os.getenv("STRIPE_WEBHOOK_SECRET", "whsec_numen_dev_stripe_jit_secret").strip(),
         require_dom_attestation=os.getenv("NUMEN_REQUIRE_DOM_ATTESTATION", "false").lower() in ("1", "true", "yes"),
+        require_auth=os.getenv("NUMEN_REQUIRE_AUTH", "false").lower() in ("1", "true", "yes"),
     )
 
 
@@ -115,6 +116,7 @@ class VirtualCard(BaseModel):
 class PasskeyChallenge(BaseModel):
     challenge_id: str; agent_id: str; spend_request: SpendRequest; reason: str
     hidden_liability_inr: float; status: PasskeyStatus; created_at: str; resolved_at: str | None = None
+    expires_at: str | None = None; approver_pubkey_b64: str | None = None; approver_signature_b64: str | None = None
 
 class A2AMessage(BaseModel):
     trace_id: str; from_agent: str; to_agent: str; action: str
@@ -142,7 +144,10 @@ class VoidCardResponse(BaseModel):
     voided: bool; card_id: str; card_status: CardStatus; released_inr: float; vault_reserved_inr: float; message: str
 
 class PasskeyResolveRequest(BaseModel):
-    action: Literal["approve", "deny"]
+    action: Literal["approve", "deny"]; approver_signature_b64: str | None = None; approver_pubkey_b64: str | None = None
+
+class IssueApiKeyRequest(BaseModel):
+    agent_id: str; label: str = "default"
 
 class AuditEvent(BaseModel):
     event_id: str; trace_id: str; agent_id: str; event_type: str; decision: str
@@ -178,8 +183,52 @@ class LocalEd25519Signer(SignerBackend):
     def key_id(self) -> str: return self._key_id
 
 
-@lru_cache(maxsize=1)
-def get_default_signer() -> SignerBackend: return LocalEd25519Signer()
+class KeyRegistry:
+    def __init__(self) -> None:
+        self._signers: dict[str, LocalEd25519Signer] = {}
+        self._active_id: str = ""
+
+    def active(self) -> LocalEd25519Signer:
+        if not self._active_id:
+            s = LocalEd25519Signer()
+            self._signers[s.key_id()] = s
+            self._active_id = s.key_id()
+        return self._signers[self._active_id]
+
+    def rotate(self, key_id: str | None = None) -> LocalEd25519Signer:
+        self.active()
+        kid = key_id or f"local-ed25519-v{len(self._signers) + 1}"
+        s = LocalEd25519Signer(private_key=Ed25519PrivateKey.generate(), key_id=kid)
+        self._signers[kid] = s
+        self._active_id = kid
+        return s
+
+    def list_public_keys(self) -> list[dict[str, Any]]:
+        self.active()
+        return [{"key_id": k, "public_key_b64": s.public_key_b64(), "active": k == self._active_id} for k, s in self._signers.items()]
+
+    def reset(self) -> None:
+        self._signers.clear(); self._active_id = ""
+
+
+_KEY_REGISTRY = KeyRegistry()
+
+def get_default_signer() -> SignerBackend: return _KEY_REGISTRY.active()
+def rotate_signing_key(key_id: str | None = None) -> dict[str, Any]:
+    prev_id = _KEY_REGISTRY.active().key_id()
+    s = _KEY_REGISTRY.rotate(key_id)
+    return {"previous_key_id": prev_id, "active_key_id": s.key_id(), "public_key_b64": s.public_key_b64(), "total_keys": len(_KEY_REGISTRY._signers)}
+def list_signing_keys() -> list[dict[str, Any]]: return _KEY_REGISTRY.list_public_keys()
+def reset_key_registry() -> None: _KEY_REGISTRY.reset()
+
+def sign_passkey_approval(challenge_id: str, action: str, private_key: Ed25519PrivateKey | None = None) -> tuple[str, str]:
+    be = LocalEd25519Signer(private_key=private_key) if private_key is not None else get_default_signer()
+    raw = f"passkey|{challenge_id}|{action}".encode("utf-8")
+    return base64.b64encode(be.sign(raw)).decode("ascii"), be.public_key_b64()
+
+def verify_passkey_approval(challenge_id: str, action: str, sig_b64: str, pub_b64: str) -> bool:
+    if not sig_b64 or not pub_b64: return False
+    return _verify_ed25519_cached(f"passkey|{challenge_id}|{action}".encode("utf-8"), sig_b64, pub_b64)
 
 def canonical_json(payload: dict[str, Any]) -> bytes:
     return json.dumps({k: v for k, v in payload.items() if k not in _SIG_FIELDS}, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")

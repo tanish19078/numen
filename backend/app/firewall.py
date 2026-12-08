@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio, hashlib, hmac, html, json, re, statistics, time, unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Any
 from urllib.parse import urlparse
@@ -230,7 +230,8 @@ def _eval_uncached(req: SpendRequest, db_path: str | None, track_velocity: bool)
         ledger.record_audit_event(tid, agent.agent_id, "SPOOFED_DOMAIN_BLOCK", "BLOCKED", msg, db_path=db_path)
         return _eval_resp(tid, t_s, "BLOCKED", msg, model, r_reason, req, ag, fp, budget, trace, camel=camel)
     if fp.has_trap:
-        ch = PasskeyChallenge(challenge_id=f"pk_{uuid4().hex[:8]}", agent_id=agent.agent_id, spend_request=req, reason=f"Hidden recurring liability (INR {fp.hidden_annual_inr:,.0f}/yr).", hidden_liability_inr=fp.hidden_annual_inr, status="PENDING", created_at=datetime.now(timezone.utc).isoformat())
+        now_pk = datetime.now(timezone.utc)
+        ch = PasskeyChallenge(challenge_id=f"pk_{uuid4().hex[:8]}", agent_id=agent.agent_id, spend_request=req, reason=f"Hidden recurring liability (INR {fp.hidden_annual_inr:,.0f}/yr).", hidden_liability_inr=fp.hidden_annual_inr, status="PENDING", created_at=now_pk.isoformat(), expires_at=(now_pk + timedelta(seconds=300)).isoformat())
         ledger.save_passkey_challenge(ch, db_path)
         ledger.record_audit_event(tid, agent.agent_id, "PASSKEY_ESCALATION", "PASSKEY_REQUIRED", ch.reason, db_path=db_path)
         return _eval_resp(tid, t_s, "PASSKEY_REQUIRED", ch.reason, model, r_reason, req, ag, fp, budget, trace, camel=camel, ch=ch)

@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import core, firewall, ledger
-from .core import CartMandate, CreateIntentMandateRequest, MerchantChargeRequest, MerchantChargeResponse, PasskeyResolveRequest, PaymentMandate, SpendRequest, VoidCardResponse
+from .core import CartMandate, CreateIntentMandateRequest, IssueApiKeyRequest, MerchantChargeRequest, MerchantChargeResponse, PasskeyResolveRequest, PaymentMandate, SpendRequest, VoidCardResponse
 
 MCP_TOOLS = [
     {"name": "request_scoped_card", "description": "Evaluate causal intent and mint 60s exact-rupee Visa PAN.", "inputSchema": {"type": "object", "properties": {"agent_id": {"type": "string"}, "merchant_name": {"type": "string"}, "merchant_domain": {"type": "string"}, "merchant_mcc": {"type": "string"}, "amount_inr": {"type": "number"}}, "required": ["agent_id", "merchant_name", "merchant_domain", "merchant_mcc", "amount_inr"]}},
@@ -42,9 +42,19 @@ def _settle_and_record(card_id: str, merchant_name: str, merchant_mcc: str, amou
     return ok, code, msg, (updated.status if ok or code in ("CARD_EXPIRED", "CARD_SHREDDED") else card.status), bal, card.agent_id
 
 
+def _enforce_auth(request: Request, target_agent_id: str | None = None) -> None:
+    raw = request.headers.get("x-agent-key", "").strip()
+    if not raw and request.headers.get("authorization", "").lower().startswith("bearer "):
+        raw = request.headers["authorization"][7:].strip()
+    if not raw and not core.get_settings().require_auth: return
+    rec = ledger.verify_agent_api_key(raw)
+    if not rec: raise HTTPException(401, "Invalid or missing agent API key")
+    if rec["agent_id"] != "admin" and target_agent_id and rec["agent_id"] != target_agent_id:
+        raise HTTPException(403, f"API key scoped to '{rec['agent_id']}' cannot act as '{target_agent_id}'")
+
 @app.get("/")
 def api_root() -> dict[str, Any]:
-    return {"service": "Numen — Layer-2 Agentic Spend Control & AP2 Backend", "version": "1.0.0", "docs": "/docs", "endpoints": {"a2a_card": "/.well-known/agent.json", "a2a_rpc": "/a2a", "mcp_rpc": "/mcp", "health": "/api/health", "evaluate": "/api/spend/evaluate", "void_card": "/api/cards/{card_id}/void", "holds": "/api/holds", "reap_holds": "/api/holds/reap", "stripe_jit_webhook": "/api/webhooks/stripe-issuing", "ledger_entries": "/api/ledger/entries", "audit_verify_chain": "/api/audit/verify-chain"}}
+    return {"service": "Numen — Layer-2 Agentic Spend Control & AP2 Backend", "version": "1.0.0", "docs": "/docs", "endpoints": {"a2a_card": "/.well-known/agent.json", "a2a_rpc": "/a2a", "mcp_rpc": "/mcp", "health": "/api/health", "evaluate": "/api/spend/evaluate", "void_card": "/api/cards/{card_id}/void", "holds": "/api/holds", "reap_holds": "/api/holds/reap", "auth_keys": "/api/auth/keys", "signing_keys": "/api/keys", "rotate_key": "/api/keys/rotate", "stripe_jit_webhook": "/api/webhooks/stripe-issuing", "ledger_entries": "/api/ledger/entries", "audit_verify_chain": "/api/audit/verify-chain"}}
 
 @app.get("/.well-known/agent.json")
 def agent_card() -> dict[str, Any]:
@@ -93,8 +103,20 @@ def verify_chain(payment_mandate_id: str) -> dict[str, Any]:
     ok, errs = core.verify_ap2_chain(im, cm, pm)
     return {"valid": ok, "errors": errs, "intent_mandate_id": im.mandate_id, "cart_id": cm.cart_id, "payment_mandate_id": pm.payment_mandate_id, "signer_key_id": core.get_default_signer().key_id()}
 
+@app.post("/api/auth/keys")
+def issue_key(req: IssueApiKeyRequest) -> dict[str, Any]:
+    if req.agent_id != "admin" and not ledger.get_agent(req.agent_id): raise HTTPException(404, f"Agent '{req.agent_id}' not found")
+    return ledger.issue_agent_api_key(req.agent_id, req.label)
+
+@app.get("/api/keys")
+def get_keys() -> dict[str, Any]: return {"keys": core.list_signing_keys()}
+
+@app.post("/api/keys/rotate")
+def rotate_key() -> dict[str, Any]: return core.rotate_signing_key()
+
 @app.post("/api/spend/evaluate")
-def evaluate_spend(req: SpendRequest) -> dict[str, Any]:
+def evaluate_spend(request: Request, req: SpendRequest) -> dict[str, Any]:
+    _enforce_auth(request, req.agent_id)
     try: return firewall.evaluate_spend_request(req).model_dump()
     except ValueError as e: raise HTTPException(400, str(e)) from e
 
@@ -106,7 +128,8 @@ def charge_card(card_id: str, req: MerchantChargeRequest) -> MerchantChargeRespo
     return MerchantChargeResponse(approved=ok, reason_code=code, message=msg, card_status=status, vault_balance_inr=bal)
 
 @app.post("/api/cards/{card_id}/void", response_model=VoidCardResponse)
-def void_card(card_id: str) -> VoidCardResponse:
+def void_card(card_id: str, request: Request) -> VoidCardResponse:
+    _enforce_auth(request)
     try: voided, status, rel, v_res, msg, aid = ledger.void_card_hold_atomic(card_id)
     except ValueError as e: raise HTTPException(404, str(e)) from e
     if voided: ledger.record_audit_event(f"void_{card_id}", aid, "HOLD_VOIDED", "VOIDED", msg)
@@ -123,7 +146,11 @@ def reap_holds() -> dict[str, Any]: return ledger.reap_expired_holds()
 def resolve_passkey(challenge_id: str, req: PasskeyResolveRequest) -> dict[str, Any]:
     ch = ledger.get_passkey_challenge(challenge_id)
     if not ch or ch.status != "PENDING": raise HTTPException(400 if ch else 404, "Invalid or already resolved PasskeyChallenge")
-    nxt = ch.model_copy(update={"status": "DENIED" if req.action == "deny" else "APPROVED", "resolved_at": datetime.now(timezone.utc).isoformat()})
+    if ch.expires_at and datetime.now(timezone.utc) > datetime.fromisoformat(ch.expires_at): raise HTTPException(400, "PasskeyChallenge expired")
+    if req.approver_signature_b64 is not None or core.get_settings().require_auth:
+        if not core.verify_passkey_approval(challenge_id, req.action, req.approver_signature_b64 or "", req.approver_pubkey_b64 or ""):
+            raise HTTPException(401, "Invalid passkey approval signature")
+    nxt = ch.model_copy(update={"status": "DENIED" if req.action == "deny" else "APPROVED", "resolved_at": datetime.now(timezone.utc).isoformat(), "approver_pubkey_b64": req.approver_pubkey_b64, "approver_signature_b64": req.approver_signature_b64})
     ledger.save_passkey_challenge(nxt)
     return {"challenge": nxt.model_dump(), "evaluation": None if req.action == "deny" else firewall.mint_after_passkey_approval(nxt).model_dump()}
 

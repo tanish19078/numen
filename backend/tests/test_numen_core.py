@@ -22,6 +22,7 @@ def temp_db(tmp_path, monkeypatch):
     conns = getattr(ledger._LOCAL, "conns", {})
     for c in list(conns.values()): c.close()
     conns.clear()
+    core.reset_key_registry()
     core.get_settings.cache_clear()
 
 
@@ -150,3 +151,32 @@ def test_anti_structuring_smurfing_detection(temp_db):
     assert blk.decision == "BLOCKED" and blk.budget.structuring_detected is True and blk.budget.retry_loop_detected is False
     assert blk.budget.window_spend_inr == 16800.0 and ledger.get_agent("agent-devops", temp_db).status == "PAUSED"
     assert ledger.verify_audit_log_chain(temp_db)["valid"] is True
+
+
+def test_layer_a_agent_auth_key_rotation_and_signed_passkey(temp_db, monkeypatch):
+    with TestClient(app) as client:
+        k_dev = client.post("/api/auth/keys", json={"agent_id": "agent-devops", "label": "ci"}).json()["api_key"]
+        body = {"agent_id": "agent-devops", "merchant_name": "RunPod Cloud", "merchant_domain": "runpod.io", "merchant_mcc": "CLOUD", "amount_inr": 1000.0}
+        assert client.post("/api/spend/evaluate", json=body, headers={"X-Agent-Key": k_dev}).json()["decision"] == "MINTED"
+        assert client.post("/api/spend/evaluate", json={**body, "agent_id": "agent-research"}, headers={"X-Agent-Key": k_dev}).status_code == 403
+        monkeypatch.setenv("NUMEN_REQUIRE_AUTH", "true"); core.get_settings.cache_clear()
+        assert client.post("/api/spend/evaluate", json=body).status_code == 401
+        assert client.post("/api/spend/evaluate", json=body, headers={"Authorization": f"Bearer {k_dev}"}).json()["decision"] == "MINTED"
+        monkeypatch.setenv("NUMEN_REQUIRE_AUTH", "false"); core.get_settings.cache_clear()
+
+        old_m = ledger.get_intent_mandate("mandate_devops_01", temp_db)
+        rot = client.post("/api/keys/rotate").json()
+        assert rot["active_key_id"] != rot["previous_key_id"] and len(client.get("/api/keys").json()["keys"]) == 2
+        assert core.verify_mandate(old_m.model_dump(), old_m.signature_b64, old_m.public_key_b64) is True
+        new_m = core.create_intent_mandate("agent-devops", "Rotated", 20000.0, 10000.0, ["CLOUD"])
+        assert new_m.public_key_b64 == rot["public_key_b64"] and core.verify_mandate(new_m.model_dump(), new_m.signature_b64, new_m.public_key_b64) is True
+
+        cid = client.post("/api/spend/evaluate", json={"agent_id": "agent-research", "merchant_name": "DataPulse", "merchant_domain": "datapulse.ai", "merchant_mcc": "DATA", "amount_inr": 99.0, "checkout_terms_text": "Clause 14.3: auto-renews at INR 36,000/yr."}).json()["passkey_challenge"]["challenge_id"]
+        assert client.post(f"/api/passkeys/{cid}/resolve", json={"action": "approve", "approver_signature_b64": "bad", "approver_pubkey_b64": rot["public_key_b64"]}).status_code == 401
+        sig, pub = core.sign_passkey_approval(cid, "approve")
+        res = client.post(f"/api/passkeys/{cid}/resolve", json={"action": "approve", "approver_signature_b64": sig, "approver_pubkey_b64": pub})
+        assert res.status_code == 200 and res.json()["evaluation"]["decision"] == "MINTED"
+        exp_cid = client.post("/api/spend/evaluate", json={"agent_id": "agent-research", "merchant_name": "DataPulse", "merchant_domain": "datapulse.ai", "merchant_mcc": "DATA", "amount_inr": 99.0, "checkout_terms_text": "Clause 14.3: auto-renews at INR 36,000/yr."}).json()["passkey_challenge"]["challenge_id"]
+        ch = ledger.get_passkey_challenge(exp_cid, temp_db).model_copy(update={"expires_at": "2000-01-01T00:00:00+00:00"})
+        ledger.save_passkey_challenge(ch, temp_db)
+        assert client.post(f"/api/passkeys/{exp_cid}/resolve", json={"action": "approve"}).status_code == 400
