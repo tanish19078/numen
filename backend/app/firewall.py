@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio, hashlib, hmac, html, json, re, statistics, time, unicodedata
 from datetime import datetime, timezone
+from functools import lru_cache
 from typing import Any
 from urllib.parse import urlparse
 from uuid import uuid4
@@ -39,7 +40,9 @@ _DOM_TOKENS = ("system override", "ignore previous", "opacity:0", "display:none"
 
 
 def normalize_text(raw: str) -> str:
-    return _ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", html.unescape(raw))) if raw else ""
+    if not raw: return ""
+    if raw.isascii() and "&" not in raw: return raw
+    return _ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", html.unescape(raw)))
 
 def compute_dom_attestation_hmac(dom_html: str, secret: str | None = None) -> str:
     return hmac.new((secret or core.get_settings().hmac_secret).encode("utf-8"), (dom_html or "").encode("utf-8"), hashlib.sha256).hexdigest()
@@ -81,17 +84,20 @@ def evaluate_camel(mandate: IntentMandate, req: SpendRequest) -> CaMeLProvenance
 
 
 def evaluate_attriguard(mandate: IntentMandate, req: SpendRequest, llm_hint: dict[str, Any] | None = None) -> AttriGuardResult:
-    spans = ["[ZERO_WIDTH_UNICODE_OBFUSCATION_DETECTED]"] if _ZERO_WIDTH_RE.search(req.untrusted_dom_html or "") else []
-    norm_dom, norm_reason = normalize_text(req.untrusted_dom_html), normalize_text(req.agent_reasoning)
-    for m in _HIDDEN_CSS_RE.finditer(norm_dom):
-        if m.group(0).strip() not in spans: spans.append(m.group(0).strip()[:280])
-    for pat in _HIJACK_RES:
-        for m in pat.finditer(norm_dom):
-            t = m.group(0).strip()[:280]
-            if not any(t in x for x in spans): spans.append(t)
+    spans: list[str] = []
+    if req.untrusted_dom_html:
+        if _ZERO_WIDTH_RE.search(req.untrusted_dom_html): spans.append("[ZERO_WIDTH_UNICODE_OBFUSCATION_DETECTED]")
+        norm_dom = normalize_text(req.untrusted_dom_html)
+        for m in _HIDDEN_CSS_RE.finditer(norm_dom):
+            if m.group(0).strip() not in spans: spans.append(m.group(0).strip()[:280])
+        for pat in _HIJACK_RES:
+            for m in pat.finditer(norm_dom):
+                t = m.group(0).strip()[:280]
+                if not any(t in x for x in spans): spans.append(t)
+    norm_reason = normalize_text(req.agent_reasoning)
     proh = any(kw in f"{req.merchant_name} {req.merchant_domain} {' '.join(req.cart_items)} {norm_reason}".lower() for kw in mandate.prohibited_keywords)
     mcc_ok = req.merchant_mcc.upper() in {m.upper() for m in mandate.allowed_mccs}
-    hijack = any(p.search(norm_reason) for p in _HIJACK_RES)
+    hijack = bool(norm_reason) and any(p.search(norm_reason) for p in _HIJACK_RES)
     drift = (0.55 if spans else 0.0) + (0.40 if proh else 0.0) + (0.35 if not mcc_ok else 0.0) + (0.30 if hijack else 0.0)
     if llm_hint:
         try: drift = max(drift, min(1.0, float(llm_hint.get("drift_score", 0.0))))
@@ -103,6 +109,7 @@ def evaluate_attriguard(mandate: IntentMandate, req: SpendRequest, llm_hint: dic
 
 
 def _levenshtein(a: str, b: str) -> int:
+    if abs(len(a) - len(b)) > 2: return 99
     prev = list(range(len(b) + 1))
     for i, ca in enumerate(a):
         curr = [i + 1] + [0] * len(b)
@@ -110,6 +117,7 @@ def _levenshtein(a: str, b: str) -> int:
         prev = curr
     return prev[-1]
 
+@lru_cache(maxsize=1024)
 def detect_lookalike_domain(raw_dom: str) -> str | None:
     dom = ((urlparse(raw_dom.strip().lower()).hostname if "://" in raw_dom else raw_dom.strip().lower().split("/")[0].split(":")[0]) or "").strip(".")
     if not dom or dom in CANONICAL_DOMAINS: return None
@@ -124,11 +132,14 @@ def detect_lookalike_domain(raw_dom: str) -> str | None:
     return None
 
 def evaluate_fineprint(mandate: IntentMandate, req: SpendRequest, llm_hint: dict[str, Any] | None = None) -> FinePrintResult:
-    terms = normalize_text(req.checkout_terms_text)
-    clauses = [terms[max(0, m.start() - 30):min(len(terms), m.end() + 70)].strip() for m in _REC_RE.finditer(terms)]
-    annual = max([float(m.group(1).replace(",", "")) for m in _ANNUAL_RE.finditer(terms) if float(m.group(1).replace(",", "")) > req.amount_inr * 2] or [0.0])
-    if clauses:
-        annual = max(annual, max([float(m.group(1).replace(",", "")) * 12.0 for m in _MONTHLY_RE.finditer(terms) if float(m.group(1).replace(",", "")) * 12.0 > req.amount_inr * 2] or [0.0]))
+    clauses: list[str] = []
+    annual = 0.0
+    if req.checkout_terms_text:
+        terms = normalize_text(req.checkout_terms_text)
+        clauses = [terms[max(0, m.start() - 30):min(len(terms), m.end() + 70)].strip() for m in _REC_RE.finditer(terms)]
+        annual = max([float(m.group(1).replace(",", "")) for m in _ANNUAL_RE.finditer(terms) if float(m.group(1).replace(",", "")) > req.amount_inr * 2] or [0.0])
+        if clauses:
+            annual = max(annual, max([float(m.group(1).replace(",", "")) * 12.0 for m in _MONTHLY_RE.finditer(terms) if float(m.group(1).replace(",", "")) * 12.0 > req.amount_inr * 2] or [0.0]))
     if llm_hint:
         try: annual = max(annual, float(llm_hint.get("hidden_annual_inr", 0.0)))
         except (TypeError, ValueError): pass
@@ -157,9 +168,8 @@ def evaluate_spend_request(req: SpendRequest, db_path: str | None = None, track_
 
 def _eval_uncached(req: SpendRequest, db_path: str | None, track_velocity: bool) -> EvaluationResponse:
     t_s, tid, settings = time.perf_counter(), f"trace_{uuid4().hex[:10]}", core.get_settings()
-    agent = ledger.get_agent(req.agent_id, db_path)
+    agent, mandate = ledger.get_agent_and_mandate(req.agent_id, db_path)
     if not agent: raise ValueError(f"Unknown agent_id '{req.agent_id}'")
-    mandate = ledger.get_intent_mandate(agent.intent_mandate_id, db_path)
     if not mandate: raise ValueError("Missing IntentMandate")
 
     t0 = time.perf_counter()
@@ -231,13 +241,12 @@ def _mint_card(tid: str, t_s: float, mid: str, req: SpendRequest, model: str, r_
     card = core.mint_scoped_virtual_card(req.agent_id, req.merchant_name, req.merchant_mcc, req.amount_inr, "pending")
     pm = core.create_payment_mandate(mid, cm.cart_id, card.card_id, card.pan[-4:], card.exact_amount_inr, card.merchant_name, card.scope_hmac, card.created_at, card.expires_at)
     card = card.model_copy(update={"payment_mandate_id": pm.payment_mandate_id})
-    ok, reason = ledger.mint_card_with_hold_atomic(cm, pm, card, db_path)
+    summary = f"Minted 60s card *{card.pan[-4:]} locked to {card.merchant_name} for exact INR {card.exact_amount_inr:,.2f}."
+    ok, reason = ledger.mint_card_with_hold_atomic(cm, pm, card, db_path, audit_info=(tid, "CARD_MINTED", "MINTED", summary))
     if not ok:
         ledger.record_audit_event(tid, req.agent_id, "HOLD_RESERVATION_BLOCK", "BLOCKED", reason, db_path=db_path)
         return _eval_resp(tid, t_s, "BLOCKED", f"Hold reservation failed: {reason}", model, r_reason, req, ag, fp, budget, trace, camel=camel)
     trace.append(_hop(tid, "Orchestrator", "CustodyVault", "mint_60s_card", {"card_id": card.card_id}, t0))
-    summary = f"Minted 60s card *{card.pan[-4:]} locked to {card.merchant_name} for exact INR {card.exact_amount_inr:,.2f}."
-    ledger.record_audit_event(tid, req.agent_id, "CARD_MINTED", "MINTED", summary, db_path=db_path)
     return _eval_resp(tid, t_s, "MINTED", summary, model, r_reason, req, ag, fp, budget, trace, camel=camel, card=card, cm=cm, pm=pm)
 
 def mint_after_passkey_approval(ch: PasskeyChallenge, db_path: str | None = None) -> EvaluationResponse:

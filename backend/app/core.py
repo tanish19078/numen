@@ -189,6 +189,18 @@ def sign_mandate(payload: dict[str, Any], private_key: Ed25519PrivateKey | None 
     raw = canonical_json(payload)
     return hashlib.sha256(raw).hexdigest(), base64.b64encode(be.sign(raw)).decode("ascii"), be.public_key_b64()
 
+@lru_cache(maxsize=64)
+def _load_pubkey(public_key_b64: str) -> Ed25519PublicKey:
+    return Ed25519PublicKey.from_public_bytes(base64.b64decode(public_key_b64))
+
+@lru_cache(maxsize=512)
+def _verify_ed25519_cached(raw: bytes, sig_b64: str, pub_b64: str) -> bool:
+    try:
+        _load_pubkey(pub_b64).verify(base64.b64decode(sig_b64), raw)
+        return True
+    except (InvalidSignature, ValueError, TypeError):
+        return False
+
 def verify_mandate(payload: dict[str, Any], signature_b64: str, public_key_b64: str, check_expiry: bool = True, now: datetime | None = None) -> bool:
     try:
         raw = canonical_json(payload)
@@ -196,9 +208,8 @@ def verify_mandate(payload: dict[str, Any], signature_b64: str, public_key_b64: 
         if check_expiry and payload.get("expires_at"):
             exp = datetime.fromisoformat(str(payload["expires_at"]))
             if (now or datetime.now(timezone.utc)) > (exp if exp.tzinfo else exp.replace(tzinfo=timezone.utc)): return False
-        Ed25519PublicKey.from_public_bytes(base64.b64decode(public_key_b64)).verify(base64.b64decode(signature_b64), raw)
-        return True
-    except (InvalidSignature, ValueError, TypeError): return False
+        return _verify_ed25519_cached(raw, signature_b64, public_key_b64)
+    except (ValueError, TypeError): return False
 
 def verify_ap2_chain(intent: IntentMandate, cart: CartMandate, payment: PaymentMandate, check_expiry: bool = True, now: datetime | None = None) -> tuple[bool, list[str]]:
     errs: list[str] = []
