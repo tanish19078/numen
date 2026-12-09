@@ -9,10 +9,13 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from pydantic import TypeAdapter, ValidationError
 
 from . import core, firewall, ledger
 from .core import CartMandate, CreateIntentMandateRequest, IssueApiKeyRequest, MerchantChargeRequest, MerchantChargeResponse, PasskeyResolveRequest, PaymentMandate, PolicyRule, RefundRequest, RefundResponse, SpendRequest, VoidCardResponse
+
+_BATCH_ADAPTER = TypeAdapter(list[SpendRequest])
 
 MCP_TOOLS = [
     {"name": "request_scoped_card", "description": "Evaluate causal intent and mint 60s exact-rupee Visa PAN.", "inputSchema": {"type": "object", "properties": {"agent_id": {"type": "string"}, "merchant_name": {"type": "string"}, "merchant_domain": {"type": "string"}, "merchant_mcc": {"type": "string"}, "amount_inr": {"type": "number"}}, "required": ["agent_id", "merchant_name", "merchant_domain", "merchant_mcc", "amount_inr"]}},
@@ -54,7 +57,7 @@ def _enforce_auth(request: Request, target_agent_id: str | None = None) -> None:
 
 @app.get("/")
 def api_root() -> dict[str, Any]:
-    return {"service": "Numen — Layer-2 Agentic Spend Control & AP2 Backend", "version": "1.0.0", "docs": "/docs", "endpoints": {"a2a_card": "/.well-known/agent.json", "a2a_rpc": "/a2a", "mcp_rpc": "/mcp", "health": "/api/health", "evaluate": "/api/spend/evaluate", "void_card": "/api/cards/{card_id}/void", "refund_card": "/api/cards/{card_id}/refund", "holds": "/api/holds", "reap_holds": "/api/holds/reap", "policies": "/api/policies", "auth_keys": "/api/auth/keys", "signing_keys": "/api/keys", "rotate_key": "/api/keys/rotate", "reconciliation": "/api/reconciliation", "metrics": "/api/metrics", "compliance_proof": "/api/compliance/proof", "stripe_jit_webhook": "/api/webhooks/stripe-issuing", "ledger_entries": "/api/ledger/entries", "audit_verify_chain": "/api/audit/verify-chain"}}
+    return {"service": "Numen — Layer-2 Agentic Spend Control & AP2 Backend", "version": "1.0.0", "docs": "/docs", "endpoints": {"a2a_card": "/.well-known/agent.json", "a2a_rpc": "/a2a", "mcp_rpc": "/mcp", "health": "/api/health", "evaluate": "/api/spend/evaluate", "batch_evaluate": "/api/spend/batch", "void_card": "/api/cards/{card_id}/void", "refund_card": "/api/cards/{card_id}/refund", "holds": "/api/holds", "reap_holds": "/api/holds/reap", "policies": "/api/policies", "auth_keys": "/api/auth/keys", "signing_keys": "/api/keys", "rotate_key": "/api/keys/rotate", "reconciliation": "/api/reconciliation", "metrics": "/api/metrics", "compliance_proof": "/api/compliance/proof", "stripe_jit_webhook": "/api/webhooks/stripe-issuing", "ledger_entries": "/api/ledger/entries", "audit_verify_chain": "/api/audit/verify-chain"}}
 
 @app.get("/.well-known/agent.json")
 def agent_card() -> dict[str, Any]:
@@ -126,39 +129,54 @@ def remove_policy(rule_id: str) -> dict[str, Any]:
     return {"deleted": True, "rule_id": rule_id}
 
 @app.post("/api/spend/evaluate")
-def evaluate_spend(request: Request, req: SpendRequest) -> dict[str, Any]:
+async def evaluate_spend(request: Request) -> Response:
+    try: req = SpendRequest.model_validate_json(await request.body())
+    except ValidationError as e: raise HTTPException(422, e.errors()) from e
     _enforce_auth(request, req.agent_id)
-    try: return firewall.evaluate_spend_request(req).model_dump()
+    try: return Response(content=firewall.evaluate_spend_request(req).model_dump_json(), media_type="application/json")
     except ValueError as e: raise HTTPException(400, str(e)) from e
 
+@app.post("/api/spend/batch")
+async def batch_evaluate_spend(request: Request) -> Response:
+    try: reqs = _BATCH_ADAPTER.validate_json(await request.body())
+    except ValidationError as e: raise HTTPException(422, e.errors()) from e
+    for aid in {r.agent_id for r in reqs}: _enforce_auth(request, aid)
+    try: res = firewall.batch_evaluate_spend_requests(reqs)
+    except ValueError as e: raise HTTPException(400, str(e)) from e
+    return Response(content="[" + ",".join(e.model_dump_json() for e in res) + "]", media_type="application/json")
+
 @app.post("/api/cards/{card_id}/charge", response_model=MerchantChargeResponse)
-def charge_card(card_id: str, req: MerchantChargeRequest) -> MerchantChargeResponse:
+async def charge_card(card_id: str, request: Request) -> Response:
+    try: req = MerchantChargeRequest.model_validate_json(await request.body())
+    except ValidationError as e: raise HTTPException(422, e.errors()) from e
     try: ok, code, msg, status, bal, aid = _settle_and_record(card_id, req.merchant_name, req.merchant_mcc, req.amount_inr, allow_partial=req.allow_partial)
     except ValueError as e: raise HTTPException(404, str(e)) from e
     ledger.record_audit_event(f"charge_{card_id}", aid, "MERCHANT_CHARGE", "SETTLED" if ok else "DECLINED", f"[{code}] {msg}")
-    return MerchantChargeResponse(approved=ok, reason_code=code, message=msg, card_status=status, vault_balance_inr=bal)
+    return Response(content=MerchantChargeResponse.model_construct(approved=ok, reason_code=code, message=msg, card_status=status, vault_balance_inr=bal).model_dump_json(), media_type="application/json")
 
 @app.post("/api/cards/{card_id}/refund", response_model=RefundResponse)
-def refund_card(card_id: str, req: RefundRequest) -> RefundResponse:
+async def refund_card(card_id: str, request: Request) -> Response:
+    try: req = RefundRequest.model_validate_json(await request.body())
+    except ValidationError as e: raise HTTPException(422, e.errors()) from e
     try: ok, rid, ref_amt, tot_ref, bal, msg, aid = ledger.refund_settled_card_atomic(card_id, req.amount_inr, req.reason)
     except ValueError as e: raise HTTPException(404, str(e)) from e
     if ok: ledger.record_audit_event(f"refund_{card_id}", aid, "MERCHANT_REFUND", "REFUNDED", msg)
-    return RefundResponse(refunded=ok, refund_id=rid, card_id=card_id, refunded_inr=ref_amt, total_refunded_inr=tot_ref, vault_balance_inr=bal, message=msg)
+    return Response(content=RefundResponse.model_construct(refunded=ok, refund_id=rid, card_id=card_id, refunded_inr=ref_amt, total_refunded_inr=tot_ref, vault_balance_inr=bal, message=msg).model_dump_json(), media_type="application/json")
 
 @app.post("/api/cards/{card_id}/void", response_model=VoidCardResponse)
-def void_card(card_id: str, request: Request) -> VoidCardResponse:
+async def void_card(card_id: str, request: Request) -> Response:
     _enforce_auth(request)
     try: voided, status, rel, v_res, msg, aid = ledger.void_card_hold_atomic(card_id)
     except ValueError as e: raise HTTPException(404, str(e)) from e
     if voided: ledger.record_audit_event(f"void_{card_id}", aid, "HOLD_VOIDED", "VOIDED", msg)
-    return VoidCardResponse(voided=voided, card_id=card_id, card_status=status, released_inr=rel, vault_reserved_inr=v_res, message=msg)
+    return Response(content=VoidCardResponse.model_construct(voided=voided, card_id=card_id, card_status=status, released_inr=rel, vault_reserved_inr=v_res, message=msg).model_dump_json(), media_type="application/json")
 
 @app.get("/api/holds")
-def get_holds(status: str | None = None, limit: int = 50) -> dict[str, Any]:
+async def get_holds(status: str | None = None, limit: int = 50) -> dict[str, Any]:
     return {"holds": [h.model_dump() for h in ledger.list_holds(limit, status)], "vault_reserved_inr": ledger.get_vault().reserved_inr}
 
 @app.post("/api/holds/reap")
-def reap_holds() -> dict[str, Any]: return ledger.reap_expired_holds()
+async def reap_holds() -> dict[str, Any]: return ledger.reap_expired_holds()
 
 @app.post("/api/passkeys/{challenge_id}/resolve")
 def resolve_passkey(challenge_id: str, req: PasskeyResolveRequest) -> dict[str, Any]:
@@ -173,22 +191,22 @@ def resolve_passkey(challenge_id: str, req: PasskeyResolveRequest) -> dict[str, 
     return {"challenge": nxt.model_dump(), "evaluation": None if req.action == "deny" else firewall.mint_after_passkey_approval(nxt).model_dump()}
 
 @app.post("/api/benchmarks/run")
-def run_benchmarks() -> dict[str, Any]: return firewall.run_240_benchmarks().model_dump()
+async def run_benchmarks() -> Response: return Response(content=firewall.run_240_benchmarks().model_dump_json(), media_type="application/json")
 
 @app.get("/api/ledger/entries")
-def get_ledger(limit: int = 100) -> dict[str, Any]: return ledger.list_ledger_entries(limit)
+async def get_ledger(limit: int = 100) -> dict[str, Any]: return ledger.list_ledger_entries(limit)
 
 @app.get("/api/audit/verify-chain")
-def verify_audit() -> dict[str, Any]: return ledger.verify_audit_log_chain()
+async def verify_audit() -> dict[str, Any]: return ledger.verify_audit_log_chain()
 
 @app.get("/api/reconciliation")
-def get_reconciliation() -> dict[str, Any]: return ledger.reconcile_vault_and_ledger()
+async def get_reconciliation() -> dict[str, Any]: return ledger.reconcile_vault_and_ledger()
 
 @app.get("/api/metrics")
-def get_metrics() -> dict[str, Any]: return firewall.get_telemetry_snapshot()
+async def get_metrics() -> dict[str, Any]: return firewall.get_telemetry_snapshot()
 
 @app.get("/api/compliance/proof")
-def get_compliance_proof(card_id: str | None = None) -> dict[str, Any]: return ledger.export_compliance_bundle(card_id)
+async def get_compliance_proof(card_id: str | None = None) -> dict[str, Any]: return ledger.export_compliance_bundle(card_id)
 
 @app.post("/api/webhooks/stripe-issuing")
 async def stripe_jit_webhook(request: Request):
