@@ -27,11 +27,12 @@ Measured locally on Windows Python 3.12 against the full 6-layer backend (`pytes
 
 | Metric | Observed Result |
 |---|---:|
-| **Core Backend Footprint** | **4 modules** (`1,206` app Python lines total) |
-| **End-to-End Spend Evaluation** (`50x` full eval + atomic hold + audit) | **`0.82 ms / eval`** (`40.8 ms` for 50 evals) |
-| **240-Scenario Firewall Benchmark** | **`3.68 ms` total** (`p50 = 0.01 ms`, `p95 = 0.02 ms`) |
+| **End-to-End Spend Evaluation** (sync WAL + 3x Ed25519 + double-entry + audit) | **`0.391 ms / eval`** (`2,561 req/s`) |
+| **Group-Commit Batch Evaluation** (`POST /api/spend/batch`, 200 reqs) | **`0.288 ms / eval`** (`3,473 req/s` engine · `2,744 req/s` over HTTP) |
+| **Idempotent Cache Hits** (RAM mirror) | **`0.0215 ms / eval`** (`46,453 req/s`) |
+| **240-Scenario Firewall Benchmark** (with C11 native kernel) | **`2.60 ms` total** (`92,217 checks/s` · `p50 = 0.009 ms`, `p95 = 0.013 ms`) |
 | **Firewall Accuracy (240 cases)** | **100.0%** sub-limit injection block rate · **0** false positives · **₹0.00** post-settlement bleed |
-| **Test Suite** | **12/12 passed in `1.52 s`** (covering all 6 layers & 3-way reconciliation) |
+| **Test Suite** | **13/13 passed in `0.96 s`** (all 6 layers, group-commit batch & 3-way reconciliation) |
 
 ---
 
@@ -39,11 +40,12 @@ Measured locally on Windows Python 3.12 against the full 6-layer backend (`pytes
 
 | Path | Responsibility |
 |---|---|
-| `backend/app/core.py` | Cached settings, Pydantic v2 models, `KeyRegistry` rotation, Ed25519 AP2 crypto, signed Passkeys & decision receipts, `CARD_JIT` / `X402_USDC` / `UPI_INTENT` instruments, Stripe JIT HMAC. |
-| `backend/app/ledger.py` | Zero-syscall thread-local SQLite WAL pool, 14 tables, two-phase `card_holds`, atomic CAS settlement, partial capture & refunds, 3-way reconciliation, compliance proofs, hash-chained audits. |
-| `backend/app/firewall.py` | Microsecond-cached quorum (`Budget`, `Anti-Structuring`, `PolicyEngine`, `CaMeL`, `AttriGuard`, `FinePrint`), Gemini Flash/Pro router, SSE broadcaster, ring-buffer telemetry, 240-case suite. |
-| `backend/app/main.py` | FastAPI REST endpoints, scoped agent auth (`_enforce_auth`), SSE `/api/stream`, MCP `/mcp`, A2A `/.well-known/agent.json` & `/a2a`, Stripe JIT webhook. |
-| `backend/tests/test_numen_core.py` | 12 consolidated end-to-end tests covering AP2 crypto, evasion defenses, holds, anti-structuring, auth/rotation, policies, multi-rail/refunds, and 3-way reconciliation. |
+| `backend/app/core.py` | Cached settings, Pydantic v2 models, buffered CSPRNG (`fast_id`), `KeyRegistry` rotation, Ed25519 AP2 chains, signed Passkeys & decision receipts, `CARD_JIT` / `X402_USDC` / `UPI_INTENT` instruments, Stripe JIT HMAC. |
+| `backend/app/_numen_native.c` | Optional ISO C11 CPython extension (`luhn_check`, `luhn_complete`, bounded Levenshtein, single-pass firewall scanner) with automatic pure-Python fallback. |
+| `backend/app/ledger.py` | Shared exclusive SQLite WAL pool (`_DBSlot`), authoritative RAM state mirror (`_MemState`), RAM velocity ring, group-commit `batch_transaction`, 14 tables, two-phase `card_holds`, partial capture & refunds, 3-way reconciliation, compliance proofs. |
+| `backend/app/firewall.py` | Native C11-accelerated quorum (`Budget`, `Anti-Structuring`, `PolicyEngine`, `CaMeL`, `AttriGuard`, `FinePrint`), `batch_evaluate_spend_requests`, Gemini Flash/Pro router, SSE broadcaster, ring-buffer telemetry, 240-case suite. |
+| `backend/app/main.py` | Async Rust-JSON FastAPI REST endpoints (including `POST /api/spend/batch`), scoped agent auth (`_enforce_auth`), SSE `/api/stream`, MCP `/mcp`, A2A `/.well-known/agent.json` & `/a2a`, Stripe JIT webhook. |
+| `backend/tests/test_numen_core.py` | 13 consolidated end-to-end tests covering AP2 crypto, evasion defenses, holds, anti-structuring, auth/rotation, policies, multi-rail/refunds, group-commit batching, and 3-way reconciliation. |
 | `docs/ARCHITECTURE.md` | Detailed 6-layer architecture, Mermaid request pipeline, double-entry math, SQLite schema, and threat model. |
 
 ---
@@ -68,7 +70,13 @@ python3 -m venv .venv
 .venv/bin/pytest -v tests/test_numen_core.py
 ```
 
-### 2. Start the API Server
+### 2. Optional: Build Native C11 Accelerator (`_numen_native`)
+Numen runs out of the box in pure Python, or compiles `backend/app/_numen_native.c` for native C11 hot-path scanning:
+```powershell
+gcc -O3 -march=native -shared -I"<PYTHON_BASE>\Include" backend\app\_numen_native.c -L"<PYTHON_BASE>" -lpython312 -o backend\app\_numen_native.pyd
+```
+
+### 3. Start the API Server
 ```powershell
 cd backend
 .\.venv\Scripts\uvicorn.exe app.main:app --host 127.0.0.1 --port 8000
@@ -128,7 +136,7 @@ All settings are read once via `@lru_cache` in `core.get_settings()` (optionally
 | Group | Endpoints |
 |---|---|
 | **Discovery & Health** | `GET /`, `GET /api/health`, `GET /api/state`, `POST /api/reset`, `GET /api/scenarios`, `GET /api/stream` (SSE) |
-| **Spend & Mandates** | `POST /api/spend/evaluate`, `POST /api/mandates`, `POST /api/mandates/{id}/verify-tamper`, `POST /api/mandates/verify-chain/{pm_id}`, `POST /api/agents/{id}/toggle-status`, `POST /api/passkeys/{id}/resolve` |
+| **Spend & Mandates** | `POST /api/spend/evaluate`, `POST /api/spend/batch`, `POST /api/mandates`, `POST /api/mandates/{id}/verify-tamper`, `POST /api/mandates/verify-chain/{pm_id}`, `POST /api/agents/{id}/toggle-status`, `POST /api/passkeys/{id}/resolve` |
 | **Cards, Holds & Refunds** | `POST /api/cards/{id}/charge`, `POST /api/cards/{id}/void`, `POST /api/cards/{id}/refund`, `GET /api/holds`, `POST /api/holds/reap` |
 | **Auth, Keys & Policies** | `POST /api/auth/keys`, `GET /api/keys`, `POST /api/keys/rotate`, `POST /api/policies`, `GET /api/policies`, `DELETE /api/policies/{id}` |
 | **Ops, Ledger & Proofs** | `GET /api/ledger/entries`, `GET /api/audit/verify-chain`, `GET /api/reconciliation`, `GET /api/metrics`, `GET /api/compliance/proof`, `POST /api/benchmarks/run` |

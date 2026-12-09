@@ -7,7 +7,7 @@
 1. **Zero-LLM Custody Boundary:** LLMs (Gemini 2.5 Flash/Pro) may only provide advisory risk hints; they never hold vault keys, never mutate ledger balances, and cannot override deterministic cryptographic, budget, capability, or reconciliation checks.
 2. **Fail-Closed Provenance Isolation:** Untrusted web content (`untrusted_dom_html`, `checkout_terms_text`, external domains) is quarantined and normalized (`html.unescape` + Unicode `NFKC` + zero-width stripping) before capability and counterfactual evaluation.
 3. **Exact Integer-Paise Double-Entry Accounting:** Every hold, capture, partial capture, void, expiry reap, and refund writes balanced `DEBIT`/`CREDIT` paise legs inside a single `BEGIN IMMEDIATE` SQLite WAL transaction, verified by 3-way vault-ledger-escrow reconciliation.
-4. **Compact, Sub-Millisecond Hot Path:** All 6 control-plane layers live in 4 cohesive modules (`core.py`, `ledger.py`, `firewall.py`, `main.py`) using LRU-cached Ed25519 verification, single-JOIN SQLite reads, O(1) hold-expiry gating, and zero-copy ASCII fast paths (`~0.82 ms/eval`).
+4. **Compact, Sub-Millisecond Hot Path:** All 6 control-plane layers live in 4 cohesive Python modules (`core.py`, `ledger.py`, `firewall.py`, `main.py`) plus an optional ISO C11 CPython accelerator (`_numen_native.c`), combining an authoritative RAM state mirror, shared exclusive SQLite WAL pool, buffered CSPRNG, `model_construct`, and async Rust-JSON FastAPI responses (`0.391 ms/eval` sync WAL · `0.288 ms/eval` group-commit batch · `21.5 µs` idempotent hits).
 
 ---
 
@@ -103,16 +103,16 @@ All monetary flows post balanced integer-paise (`1 INR = 100 paise`) entries int
 
 ## 5. SQLite Schema & Performance Model
 
-`ledger.py` manages **14 tables** in SQLite WAL mode (`PRAGMA journal_mode=WAL; synchronous=NORMAL; temp_store=MEMORY; cache_size=-16000; mmap_size=67108864; foreign_keys=ON`):
+`ledger.py` manages **14 tables** in SQLite WAL mode (`PRAGMA locking_mode=EXCLUSIVE; journal_mode=WAL; synchronous=NORMAL; temp_store=MEMORY; cache_size=-32000; mmap_size=134217728; wal_autocheckpoint=10000; foreign_keys=ON`):
 - **State & Accounting:** `master_vault`, `agent_accounts`, `virtual_cards`, `card_holds`, `transactions`, `refunds`, `ledger_entries`
 - **Security & Governance:** `mandates`, `passkey_challenges`, `agent_keys`, `policy_rules`, `spend_history`, `idempotency_keys`, `audit_events`
 
-Hot-path latency (`~0.82 ms/eval`) is achieved through:
-- Thread-local persistent connections (`_LOCAL.conns`) + resolved path cache (`_PATH_CACHE`) eliminating per-call filesystem syscalls.
-- `@lru_cache` on `_load_pubkey`, `_verify_ed25519_cached`, and `detect_lookalike_domain`.
-- O(1) in-memory `_NEXT_EXPIRY` guard skipping expired-hold scans until a hold is actually due.
-- In-memory `_POLICY_CACHE` invalidated only on policy writes/deletes/resets.
-- Single-JOIN `get_agent_and_mandate` and single-`BEGIN IMMEDIATE` hold + audit commit.
+Sub-millisecond latency (`0.391 ms/eval` sync WAL, `0.288 ms/eval` batch group-commit, `21.5 µs` idempotent cache hits, `92,217 checks/s` on the 240-scenario firewall suite) is achieved through:
+- **Shared Exclusive SQLite Pool (`_DBSlot`):** Single persistent connection + `RLock` per DB path, eliminating Win32 lock/unlock syscalls and cross-thread lock contention.
+- **Authoritative RAM State Mirror (`_MemState`):** Caches vault/agent balances, pre-verified `IntentMandate`s, `last_audit_hash`, `policy_rules`, `idempotency` responses, and a 300s RAM velocity ring (`deque`)—giving 0-SELECT minting and automatic invalidation on external raw SQL writes via `conn.total_changes`.
+- **Group-Commit Batching (`POST /api/spend/batch`):** Executes batches inside a single `BEGIN IMMEDIATE ... COMMIT` transaction via `ledger.batch_transaction()`.
+- **Native C11 CPython Kernel (`_numen_native.c`):** Single-pass UTF-8 DOM/keyword/reason scanner, stack-allocated bounded Levenshtein, and C Luhn validation/completion (with automatic pure-Python fallback).
+- **Zero-Syscall Entropy & Direct Rust-JSON HTTP:** 4KB buffered `os.urandom` pool (`fast_bytes`, `fast_id`), Pydantic `model_construct`, `@lru_cache` Ed25519 verification, and `async def` FastAPI routes returning `model_dump_json()` directly.
 
 ---
 
