@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import base64, hashlib, hmac, json, os, secrets
+import base64, hashlib, hmac, itertools, json, os, secrets, threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -15,6 +15,31 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from pydantic import BaseModel, Field
+
+try:
+    from . import _numen_native as _NAT
+except ImportError:
+    _NAT = None
+
+_LUHN_DBL = (0, 2, 4, 6, 8, 1, 3, 5, 7, 9)
+_ID_SALT = os.urandom(2).hex()
+_ID_CTR = itertools.count(1)
+_ENT_LOCK = threading.Lock()
+_ENT_BUF = bytearray()
+_ENT_POS = 0
+
+def fast_bytes(n: int) -> bytes:
+    global _ENT_BUF, _ENT_POS
+    with _ENT_LOCK:
+        if _ENT_POS + n > len(_ENT_BUF):
+            _ENT_BUF = bytearray(os.urandom(4096))
+            _ENT_POS = 0
+        out = bytes(_ENT_BUF[_ENT_POS:_ENT_POS + n])
+        _ENT_POS += n
+        return out
+
+def fast_id(prefix: str) -> str:
+    return f"{prefix}_{_ID_SALT}{next(_ID_CTR):06x}"
 
 AgentStatus = Literal["ACTIVE", "PAUSED"]
 CardStatus = Literal["ACTIVE", "SETTLED", "EXPIRED", "SHREDDED", "VOIDED"]
@@ -266,12 +291,17 @@ def verify_decision_receipt(trace_id: str, agent_id: str, decision: str, merchan
     return _verify_ed25519_cached(raw, sig_b64, pub_b64)
 
 def canonical_json(payload: dict[str, Any]) -> bytes:
-    return json.dumps({k: v for k, v in payload.items() if k not in _SIG_FIELDS}, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    if any(k in payload for k in _SIG_FIELDS):
+        payload = {k: v for k, v in payload.items() if k not in _SIG_FIELDS}
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+def _sign_raw_json(raw: bytes, signer: SignerBackend | None = None) -> tuple[str, str, str]:
+    be = signer or _KEY_REGISTRY.active()
+    return hashlib.sha256(raw).hexdigest(), base64.b64encode(be.sign(raw)).decode("ascii"), be.public_key_b64()
 
 def sign_mandate(payload: dict[str, Any], private_key: Ed25519PrivateKey | None = None, signer: SignerBackend | None = None) -> tuple[str, str, str]:
-    be = LocalEd25519Signer(private_key=private_key) if private_key is not None else (signer or get_default_signer())
-    raw = canonical_json(payload)
-    return hashlib.sha256(raw).hexdigest(), base64.b64encode(be.sign(raw)).decode("ascii"), be.public_key_b64()
+    be = LocalEd25519Signer(private_key=private_key) if private_key is not None else (signer or _KEY_REGISTRY.active())
+    return _sign_raw_json(canonical_json(payload), be)
 
 @lru_cache(maxsize=64)
 def _load_pubkey(public_key_b64: str) -> Ed25519PublicKey:
@@ -310,41 +340,59 @@ def create_intent_mandate(agent_id: str, natural_language_intent: str, max_daily
     h, sig, pub = sign_mandate(base)
     return IntentMandate(**base, canonical_hash=h, signature_b64=sig, public_key_b64=pub)
 
-def create_cart_mandate(intent_mandate_id: str, req: SpendRequest) -> CartMandate:
-    base = {"cart_id": f"cart_{uuid4().hex[:10]}", "intent_mandate_id": intent_mandate_id, "agent_id": req.agent_id, "merchant_name": req.merchant_name, "merchant_domain": req.merchant_domain.lower(), "merchant_mcc": req.merchant_mcc.upper(), "amount_inr": round(float(req.amount_inr), 2), "currency": req.currency.upper(), "cart_items": list(req.cart_items), "terms_sha256": hashlib.sha256((req.checkout_terms_text or "").encode("utf-8")).hexdigest(), "issued_at": datetime.now(timezone.utc).isoformat()}
-    h, sig, pub = sign_mandate(base)
-    return CartMandate(**base, canonical_hash=h, signature_b64=sig, public_key_b64=pub)
+def create_cart_mandate(intent_mandate_id: str, req: SpendRequest, now_iso: str | None = None) -> CartMandate:
+    base = {
+        "agent_id": req.agent_id, "amount_inr": round(float(req.amount_inr), 2), "cart_id": fast_id("cart"),
+        "cart_items": list(req.cart_items), "currency": req.currency.upper(), "intent_mandate_id": intent_mandate_id,
+        "issued_at": now_iso or datetime.now(timezone.utc).isoformat(), "merchant_domain": req.merchant_domain.lower(),
+        "merchant_mcc": req.merchant_mcc.upper(), "merchant_name": req.merchant_name,
+        "terms_sha256": hashlib.sha256((req.checkout_terms_text or "").encode("utf-8")).hexdigest(),
+    }
+    raw = json.dumps(base, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    h, sig, pub = _sign_raw_json(raw)
+    return CartMandate.model_construct(**base, canonical_hash=h, signature_b64=sig, public_key_b64=pub)
 
 def create_payment_mandate(intent_mandate_id: str, cart_id: str, card_id: str, pan_last4: str, exact_amount_inr: float, merchant_name: str, scope_hmac: str, issued_at: str, expires_at: str) -> PaymentMandate:
-    base = {"payment_mandate_id": f"pm_{uuid4().hex[:10]}", "intent_mandate_id": intent_mandate_id, "cart_id": cart_id, "card_id": card_id, "pan_last4": pan_last4, "exact_amount_inr": round(float(exact_amount_inr), 2), "merchant_name": merchant_name, "scope_hmac": scope_hmac, "issued_at": issued_at, "expires_at": expires_at}
-    h, sig, pub = sign_mandate(base)
-    return PaymentMandate(**base, canonical_hash=h, signature_b64=sig, public_key_b64=pub)
+    base = {
+        "card_id": card_id, "cart_id": cart_id, "exact_amount_inr": round(float(exact_amount_inr), 2),
+        "expires_at": expires_at, "intent_mandate_id": intent_mandate_id, "issued_at": issued_at,
+        "merchant_name": merchant_name, "pan_last4": pan_last4, "payment_mandate_id": fast_id("pm"),
+        "scope_hmac": scope_hmac,
+    }
+    raw = json.dumps(base, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    h, sig, pub = _sign_raw_json(raw)
+    return PaymentMandate.model_construct(**base, canonical_hash=h, signature_b64=sig, public_key_b64=pub)
 
 def is_valid_luhn(pan: str) -> bool:
+    if _NAT is not None: return _NAT.luhn_check(pan)
     d = [int(c) for c in pan.replace(" ", "") if c.isdigit()]
-    return len(d) == 16 and sum((v * 2 - 9 if v * 2 > 9 else v * 2) if i % 2 else v for i, v in enumerate(reversed(d))) % 10 == 0
+    return len(d) == 16 and sum(_LUHN_DBL[v] if i % 2 else v for i, v in enumerate(reversed(d))) % 10 == 0
 
 def compute_luhn_pan(prefix: str = "453289") -> str:
-    p = prefix + "".join(str(secrets.randbelow(10)) for _ in range(15 - len(prefix)))
-    s = sum((int(v) * 2 - 9 if int(v) * 2 > 9 else int(v) * 2) if i % 2 == 0 else int(v) for i, v in enumerate(reversed(p)))
+    need = 15 - len(prefix)
+    rand_n = int.from_bytes(fast_bytes(5), "big") % (10 ** need)
+    p = f"{prefix}{rand_n:0{need}d}"
+    if _NAT is not None: return _NAT.luhn_complete(p)
+    s = sum(_LUHN_DBL[ord(v) - 48] if i % 2 == 0 else (ord(v) - 48) for i, v in enumerate(reversed(p)))
     return p + str((10 - (s % 10)) % 10)
 
 def compute_scope_hmac(card_id: str, merchant_name: str, merchant_mcc: str, exact_amount_inr: float, expires_at: str, secret: str | None = None) -> str:
     msg = f"{card_id}|{merchant_name.strip().lower()}|{merchant_mcc.strip().upper()}|{int(round(exact_amount_inr * 100))}|{expires_at}".encode("utf-8")
     return hmac.new((secret or get_settings().hmac_secret).encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
-def mint_scoped_virtual_card(agent_id: str, merchant_name: str, merchant_mcc: str, exact_amount_inr: float, payment_mandate_id: str, ttl_seconds: int | None = None, now: datetime | None = None) -> VirtualCard:
+def mint_scoped_virtual_card(agent_id: str, merchant_name: str, merchant_mcc: str, exact_amount_inr: float, payment_mandate_id: str, ttl_seconds: int | None = None, now: datetime | None = None, now_iso: str | None = None) -> VirtualCard:
     s, ts = get_settings(), now or datetime.now(timezone.utc)
     exp = ts + timedelta(seconds=s.card_ttl_seconds if ttl_seconds is None else ttl_seconds)
-    cid, pan, exp_iso = f"vc_{uuid4().hex[:10]}", compute_luhn_pan(), exp.isoformat()
+    cid, pan, exp_iso = fast_id("vc"), compute_luhn_pan(), exp.isoformat()
     sh = compute_scope_hmac(cid, merchant_name, merchant_mcc, exact_amount_inr, exp_iso, s.hmac_secret)
-    return VirtualCard(card_id=cid, agent_id=agent_id, pan=pan, pan_masked=f"{pan[:4]} •••• •••• {pan[-4:]}", cvv=f"{secrets.randbelow(900) + 100}", exp_month=f"{exp.month:02d}", exp_year=str(exp.year + 2)[-2:], merchant_name=merchant_name, merchant_mcc=merchant_mcc.upper(), exact_amount_inr=round(float(exact_amount_inr), 2), status="ACTIVE", scope_hmac=sh, payment_mandate_id=payment_mandate_id, created_at=ts.isoformat(), expires_at=exp_iso)
+    cvv_num = (int.from_bytes(fast_bytes(2), "big") % 900) + 100
+    return VirtualCard.model_construct(card_id=cid, agent_id=agent_id, pan=pan, pan_masked=f"{pan[:4]} •••• •••• {pan[-4:]}", cvv=str(cvv_num), exp_month=f"{exp.month:02d}", exp_year=str(exp.year + 2)[-2:], merchant_name=merchant_name, merchant_mcc=merchant_mcc.upper(), exact_amount_inr=round(float(exact_amount_inr), 2), status="ACTIVE", scope_hmac=sh, payment_mandate_id=payment_mandate_id, created_at=now_iso or ts.isoformat(), expires_at=exp_iso, settled_at=None)
 
 def build_rail_instrument(rail: PaymentRail, card: VirtualCard, merchant_domain: str) -> RailInstrument:
     if rail == "X402_USDC":
         usdc = round(card.exact_amount_inr / 84.0, 6)
         raw = f"x402|{card.card_id}|{merchant_domain.lower()}|{usdc}|{card.expires_at}".encode("utf-8")
-        sig = base64.b64encode(get_default_signer().sign(raw)).decode("ascii")
+        sig = base64.b64encode(_KEY_REGISTRY.active().sign(raw)).decode("ascii")
         payload = {"scheme": "x402-exact-usdc", "network": "base", "usdc_amount": usdc, "fx_inr_per_usdc": 84.0, "payee": merchant_domain.lower(), "valid_before": card.expires_at, "x_payment_signature": sig}
     elif rail == "UPI_INTENT":
         slug = "".join(c for c in card.merchant_name.lower() if c.isalnum())[:18] or "merchant"
@@ -352,7 +400,7 @@ def build_rail_instrument(rail: PaymentRail, card: VirtualCard, merchant_domain:
         payload = {"upi_uri": uri, "vpa": f"{slug}@numen", "mandate_hmac": card.scope_hmac, "expires_at": card.expires_at}
     else:
         payload = {"pan_masked": card.pan_masked, "exp": f"{card.exp_month}/{card.exp_year}", "scope_hmac": card.scope_hmac}
-    return RailInstrument(instrument_id=f"inst_{uuid4().hex[:10]}", rail=rail, card_id=card.card_id, agent_id=card.agent_id, merchant_name=card.merchant_name, exact_amount_inr=card.exact_amount_inr, status=card.status, payload=payload, expires_at=card.expires_at)
+    return RailInstrument.model_construct(instrument_id=fast_id("inst"), rail=rail, card_id=card.card_id, agent_id=card.agent_id, merchant_name=card.merchant_name, exact_amount_inr=card.exact_amount_inr, status=card.status, payload=payload, expires_at=card.expires_at)
 
 def validate_and_settle_charge(card: VirtualCard, merchant_name: str, merchant_mcc: str, charge_amount_inr: float, now: datetime | None = None, tolerance_bps: int = 0, allow_partial: bool = False) -> tuple[bool, str, str, VirtualCard]:
     ts = now or datetime.now(timezone.utc)
