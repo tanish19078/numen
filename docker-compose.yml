@@ -1,0 +1,16 @@
+services:
+  numen:
+    build: .
+    ports:
+      - "8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NUMEN_DB_PATH: /data/numen.db
+    volumes:
+      - numen_data:/data
+    restart: unless-stopped
+
+volumes:
+  numen_data:

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-import asyncio, json
+import asyncio, hmac, json, time
+from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
@@ -45,13 +46,36 @@ def _settle_and_record(card_id: str, merchant_name: str, merchant_mcc: str, amou
     return ok, code, msg, (updated.status if ok or code in ("CARD_EXPIRED", "CARD_SHREDDED") else card.status), bal, card.agent_id
 
 
-def _enforce_auth(request: Request, target_agent_id: str | None = None) -> None:
+class _RateLimiter:
+    def __init__(self) -> None: self._hits: dict[str, deque[float]] = {}
+    def check(self, key: str, limit_rpm: int) -> bool:
+        if limit_rpm <= 0: return True
+        now = time.time(); cut = now - 60.0
+        q = self._hits.setdefault(key, deque())
+        while q and q[0] < cut: q.popleft()
+        if len(q) >= limit_rpm: return False
+        q.append(now)
+        return True
+    def reset(self) -> None: self._hits.clear()
+
+_RATE_LIMITER = _RateLimiter()
+
+def _enforce_auth(request: Request, target_agent_id: str | None = None, require_admin: bool = False) -> None:
+    s = core.get_settings()
     raw = request.headers.get("x-agent-key", "").strip()
     if not raw and request.headers.get("authorization", "").lower().startswith("bearer "):
         raw = request.headers["authorization"][7:].strip()
-    if not raw and not core.get_settings().require_auth: return
-    rec = ledger.verify_agent_api_key(raw)
+    rl_key = raw[:12] if raw else (request.client.host if request.client else "local")
+    if s.rate_limit_rpm > 0 and not _RATE_LIMITER.check(rl_key, s.rate_limit_rpm):
+        raise HTTPException(429, "Rate limit exceeded")
+    if not raw and not s.require_auth: return
+    if raw and s.admin_api_key and hmac.compare_digest(raw, s.admin_api_key):
+        rec = {"agent_id": "admin"}
+    else:
+        rec = ledger.verify_agent_api_key(raw)
     if not rec: raise HTTPException(401, "Invalid or missing agent API key")
+    if require_admin and rec["agent_id"] != "admin":
+        raise HTTPException(403, "Admin privileges required")
     if rec["agent_id"] != "admin" and target_agent_id and rec["agent_id"] != target_agent_id:
         raise HTTPException(403, f"API key scoped to '{rec['agent_id']}' cannot act as '{target_agent_id}'")
 
@@ -73,19 +97,23 @@ def get_state() -> dict[str, Any]:
     return {"vault": ledger.get_vault().model_dump(), "agents": [a.model_dump() for a in ledger.list_agents()], "mandates": ledger.list_mandates(), "cards": [c.model_dump() for c in ledger.list_virtual_cards()], "holds": [h.model_dump() for h in ledger.list_holds()], "passkeys": [p.model_dump() for p in ledger.list_passkeys()], "audit_events": [e.model_dump() for e in ledger.list_audit_events()]}
 
 @app.post("/api/reset")
-def reset_state() -> dict[str, Any]: ledger.reset_demo_state(); return get_state()
+def reset_state(request: Request) -> dict[str, Any]:
+    _enforce_auth(request, require_admin=True)
+    ledger.reset_demo_state(); return get_state()
 
 @app.get("/api/scenarios")
 def list_scenarios() -> dict[str, Any]: return {"scenarios": firewall.DEMO_SCENARIOS}
 
 @app.post("/api/agents/{agent_id}/toggle-status")
-def toggle_agent(agent_id: str) -> dict[str, Any]:
+def toggle_agent(agent_id: str, request: Request) -> dict[str, Any]:
+    _enforce_auth(request, require_admin=True)
     ag = ledger.get_agent(agent_id)
     if not ag: raise HTTPException(404, f"Agent '{agent_id}' not found")
     return {"agent": ledger.set_agent_status(agent_id, "PAUSED" if ag.status == "ACTIVE" else "ACTIVE").model_dump()}
 
 @app.post("/api/mandates")
-def create_mandate(req: CreateIntentMandateRequest) -> dict[str, Any]:
+def create_mandate(req: CreateIntentMandateRequest, request: Request) -> dict[str, Any]:
+    _enforce_auth(request, require_admin=True)
     if not ledger.get_agent(req.agent_id): raise HTTPException(404, f"Agent '{req.agent_id}' not found")
     m = core.create_intent_mandate(req.agent_id, req.natural_language_intent, req.max_daily_inr, req.max_single_tx_inr, req.allowed_mccs, req.prohibited_keywords, req.allow_recurring)
     ledger.update_agent_intent_mandate(m)
@@ -107,7 +135,8 @@ def verify_chain(payment_mandate_id: str) -> dict[str, Any]:
     return {"valid": ok, "errors": errs, "intent_mandate_id": im.mandate_id, "cart_id": cm.cart_id, "payment_mandate_id": pm.payment_mandate_id, "signer_key_id": core.get_default_signer().key_id()}
 
 @app.post("/api/auth/keys")
-def issue_key(req: IssueApiKeyRequest) -> dict[str, Any]:
+def issue_key(req: IssueApiKeyRequest, request: Request) -> dict[str, Any]:
+    _enforce_auth(request, require_admin=True)
     if req.agent_id != "admin" and not ledger.get_agent(req.agent_id): raise HTTPException(404, f"Agent '{req.agent_id}' not found")
     return ledger.issue_agent_api_key(req.agent_id, req.label)
 
@@ -115,16 +144,24 @@ def issue_key(req: IssueApiKeyRequest) -> dict[str, Any]:
 def get_keys() -> dict[str, Any]: return {"keys": core.list_signing_keys()}
 
 @app.post("/api/keys/rotate")
-def rotate_key() -> dict[str, Any]: return core.rotate_signing_key()
+def rotate_key(request: Request) -> dict[str, Any]:
+    _enforce_auth(request, require_admin=True)
+    res = core.rotate_signing_key()
+    kid, enc, pub = core.export_active_key_record()
+    ledger.save_signing_key(kid, enc, pub, active=True)
+    return res
 
 @app.post("/api/policies")
-def upsert_policy(rule: PolicyRule) -> dict[str, Any]: return {"rule": ledger.save_policy_rule(rule).model_dump()}
+def upsert_policy(rule: PolicyRule, request: Request) -> dict[str, Any]:
+    _enforce_auth(request, require_admin=True)
+    return {"rule": ledger.save_policy_rule(rule).model_dump()}
 
 @app.get("/api/policies")
 def get_policies(agent_id: str | None = None) -> dict[str, Any]: return {"rules": [r.model_dump() for r in ledger.list_policy_rules(agent_id)]}
 
 @app.delete("/api/policies/{rule_id}")
-def remove_policy(rule_id: str) -> dict[str, Any]:
+def remove_policy(rule_id: str, request: Request) -> dict[str, Any]:
+    _enforce_auth(request, require_admin=True)
     if not ledger.delete_policy_rule(rule_id): raise HTTPException(404, f"Policy '{rule_id}' not found")
     return {"deleted": True, "rule_id": rule_id}
 
@@ -140,6 +177,8 @@ async def evaluate_spend(request: Request) -> Response:
 async def batch_evaluate_spend(request: Request) -> Response:
     try: reqs = _BATCH_ADAPTER.validate_json(await request.body())
     except ValidationError as e: raise HTTPException(422, e.errors()) from e
+    if len(reqs) > core.get_settings().max_batch_size:
+        raise HTTPException(400, f"Batch exceeds max size ({core.get_settings().max_batch_size})")
     for aid in {r.agent_id for r in reqs}: _enforce_auth(request, aid)
     try: res = firewall.batch_evaluate_spend_requests(reqs)
     except ValueError as e: raise HTTPException(400, str(e)) from e

@@ -14,6 +14,7 @@ from uuid import uuid4
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pydantic import BaseModel, Field
 
 try:
@@ -54,6 +55,7 @@ class Settings:
     gemini_api_key: str; gemini_flash_model: str; gemini_pro_model: str; db_path: str
     card_ttl_seconds: int; drift_threshold: float; hmac_secret: str
     signing_seed_hex: str; stripe_webhook_secret: str; require_dom_attestation: bool; require_auth: bool = False
+    admin_api_key: str = ""; max_batch_size: int = 500; rate_limit_rpm: int = 0
 
 
 @lru_cache(maxsize=1)
@@ -78,6 +80,9 @@ def get_settings() -> Settings:
         stripe_webhook_secret=os.getenv("STRIPE_WEBHOOK_SECRET", "whsec_numen_dev_stripe_jit_secret").strip(),
         require_dom_attestation=os.getenv("NUMEN_REQUIRE_DOM_ATTESTATION", "false").lower() in ("1", "true", "yes"),
         require_auth=os.getenv("NUMEN_REQUIRE_AUTH", "false").lower() in ("1", "true", "yes"),
+        admin_api_key=os.getenv("NUMEN_ADMIN_KEY", "").strip(),
+        max_batch_size=int(os.getenv("NUMEN_MAX_BATCH_SIZE", "500")),
+        rate_limit_rpm=int(os.getenv("NUMEN_RATE_LIMIT_RPM", "0")),
     )
 
 
@@ -231,6 +236,19 @@ class LocalEd25519Signer(SignerBackend):
     def sign(self, raw: bytes) -> bytes: return self._key.sign(raw)
     def public_key_b64(self) -> str: return self._pub_b64
     def key_id(self) -> str: return self._key_id
+    def private_seed_bytes(self) -> bytes:
+        return self._key.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
+
+
+def encrypt_seed(seed: bytes, secret: str | None = None) -> str:
+    k = hashlib.sha256(((secret or get_settings().hmac_secret) + "|numen-keystore-v1").encode("utf-8")).digest()
+    nonce = os.urandom(12)
+    return base64.b64encode(nonce + AESGCM(k).encrypt(nonce, seed, None)).decode("ascii")
+
+def decrypt_seed(enc_b64: str, secret: str | None = None) -> bytes:
+    k = hashlib.sha256(((secret or get_settings().hmac_secret) + "|numen-keystore-v1").encode("utf-8")).digest()
+    raw = base64.b64decode(enc_b64)
+    return AESGCM(k).decrypt(raw[:12], raw[12:], None)
 
 
 class KeyRegistry:
@@ -253,6 +271,17 @@ class KeyRegistry:
         self._active_id = kid
         return s
 
+    def load_records(self, records: list[dict[str, Any]]) -> None:
+        if not records: return
+        self._signers.clear(); self._active_id = ""
+        for rec in records:
+            seed = decrypt_seed(rec["enc_seed_b64"])
+            s = LocalEd25519Signer(private_key=Ed25519PrivateKey.from_private_bytes(seed), key_id=rec["key_id"])
+            self._signers[rec["key_id"]] = s
+            if rec.get("active"): self._active_id = rec["key_id"]
+        if not self._active_id and self._signers:
+            self._active_id = next(iter(self._signers))
+
     def list_public_keys(self) -> list[dict[str, Any]]:
         self.active()
         return [{"key_id": k, "public_key_b64": s.public_key_b64(), "active": k == self._active_id} for k, s in self._signers.items()]
@@ -264,6 +293,10 @@ class KeyRegistry:
 _KEY_REGISTRY = KeyRegistry()
 
 def get_default_signer() -> SignerBackend: return _KEY_REGISTRY.active()
+def export_active_key_record() -> tuple[str, str, str]:
+    s = _KEY_REGISTRY.active()
+    return s.key_id(), encrypt_seed(s.private_seed_bytes()), s.public_key_b64()
+def load_signing_keys_into_registry(records: list[dict[str, Any]]) -> None: _KEY_REGISTRY.load_records(records)
 def rotate_signing_key(key_id: str | None = None) -> dict[str, Any]:
     prev_id = _KEY_REGISTRY.active().key_id()
     s = _KEY_REGISTRY.rotate(key_id)

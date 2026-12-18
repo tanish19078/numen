@@ -12,7 +12,8 @@ from typing import Iterator
 from .core import (
     AgentAccount, AuditEvent, CartMandate, HoldRecord, IntentMandate, MasterVault,
     PasskeyChallenge, PaymentMandate, PolicyRule, VirtualCard,
-    create_intent_mandate, fast_id, get_default_signer, get_settings, sign_mandate, verify_mandate,
+    create_intent_mandate, export_active_key_record, fast_id, get_default_signer,
+    get_settings, load_signing_keys_into_registry, sign_mandate, verify_mandate,
 )
 
 DEFAULT_VAULT_ID, DEFAULT_VAULT_NAME, DEFAULT_VAULT_BALANCE = "vault_acme_01", "Acme AI Labs — Operating Vault", 1840000.0
@@ -36,6 +37,7 @@ CREATE TABLE IF NOT EXISTS card_holds (hold_id TEXT PRIMARY KEY, card_id TEXT UN
 CREATE TABLE IF NOT EXISTS agent_keys (key_hash TEXT PRIMARY KEY, key_prefix TEXT NOT NULL, agent_id TEXT NOT NULL, label TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS policy_rules (rule_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, mode TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS refunds (refund_id TEXT PRIMARY KEY, card_id TEXT NOT NULL, agent_id TEXT NOT NULL, amount_paise INTEGER NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS signing_keys (key_id TEXT PRIMARY KEY, enc_seed_b64 TEXT NOT NULL, public_key_b64 TEXT NOT NULL, active INTEGER NOT NULL, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_holds_status ON card_holds(status, agent_id, expires_at);
 """
 
@@ -208,9 +210,15 @@ def init_and_seed_db(db_path: str | None = None) -> None:
     init_schema(db_path)
     slot = _get_slot(db_path)
     with slot.lock:
+        sk_rows = slot.conn.execute("SELECT key_id, enc_seed_b64, public_key_b64, active, created_at FROM signing_keys ORDER BY created_at ASC").fetchall()
+        if sk_rows:
+            load_signing_keys_into_registry([dict(r) for r in sk_rows])
+        else:
+            kid, enc, pub = export_active_key_record()
+            slot.conn.execute("INSERT OR IGNORE INTO signing_keys VALUES (?, ?, ?, 1, ?)", (kid, enc, pub, datetime.now(timezone.utc).isoformat()))
         if slot.conn.execute("SELECT COUNT(*) FROM master_vault").fetchone()[0] == 0:
             _seed(slot.conn)
-            slot.conn.commit()
+        if slot.conn.in_transaction: slot.conn.commit()
         slot.mem = None
 
 
@@ -218,11 +226,27 @@ def reset_demo_state(db_path: str | None = None) -> None:
     init_schema(db_path)
     slot = _get_slot(db_path)
     with slot.lock:
-        for t in ("audit_events", "ledger_entries", "idempotency_keys", "refunds", "transactions", "spend_history", "passkey_challenges", "card_holds", "agent_keys", "policy_rules", "virtual_cards", "mandates", "agent_accounts", "master_vault"):
+        for t in ("audit_events", "ledger_entries", "idempotency_keys", "refunds", "transactions", "spend_history", "passkey_challenges", "card_holds", "agent_keys", "policy_rules", "signing_keys", "virtual_cards", "mandates", "agent_accounts", "master_vault"):
             slot.conn.execute(f"DELETE FROM {t}")
         _seed(slot.conn)
+        kid, enc, pub = export_active_key_record()
+        slot.conn.execute("INSERT OR REPLACE INTO signing_keys VALUES (?, ?, ?, 1, ?)", (kid, enc, pub, datetime.now(timezone.utc).isoformat()))
         slot.conn.commit()
         slot.mem = None
+
+
+def save_signing_key(key_id: str, enc_seed_b64: str, public_key_b64: str, active: bool = True, db_path: str | None = None) -> None:
+    slot = _get_slot(db_path)
+    with slot.lock:
+        if active: slot.conn.execute("UPDATE signing_keys SET active = 0")
+        slot.conn.execute("INSERT OR REPLACE INTO signing_keys VALUES (?, ?, ?, ?, ?)", (key_id, enc_seed_b64, public_key_b64, 1 if active else 0, datetime.now(timezone.utc).isoformat()))
+        if not slot.in_batch and slot.conn.in_transaction: slot.conn.commit()
+
+
+def load_signing_keys(db_path: str | None = None) -> list[dict]:
+    slot = _get_slot(db_path)
+    with slot.lock:
+        return [dict(r) for r in slot.conn.execute("SELECT key_id, enc_seed_b64, public_key_b64, active, created_at FROM signing_keys ORDER BY created_at ASC").fetchall()]
 
 
 def _insert_double_entry(conn: sqlite3.Connection, tx_id: str, debit_acc: str, credit_acc: str, paise: int, ts: str) -> None:
