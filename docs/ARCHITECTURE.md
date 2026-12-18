@@ -69,7 +69,8 @@ flowchart TD
 ### L4 — Multi-Rail Execution & Lifecycle (`core.py`, `ledger.py`)
 Every approved spend mints a 60-second HMAC-locked `VirtualCard` plus a rail-specific `RailInstrument`:
 - **`CARD_JIT`:** Valid 16-digit Luhn PAN, CVV, `scope_hmac = HMAC-SHA256(card_id|merchant|mcc|paise|expires_at)`, single-use permanent `SHREDDED` transition on capture.
-- **`X402_USDC`:** Deterministic exact-USDC authorization payload (`scheme: x402-exact-usdc`, `network: base`, `usdc_amount`, `valid_before`, Ed25519 `x_payment_signature`).
+- **`X402_USDC`:** Exact Ethereum Keccak-256 + SECP256K1 **EIP-712 / EIP-3009 `TransferWithAuthorization`** payload (`scheme: x402-eip3009-usdc`, `network: base-sepolia`, `chain_id: 84532`, `token_contract`, `payer_address`, `value_micro_usdc`, `nonce`, `eip712_digest`, `x_payment_signature`) via `rails.py`, verifiable offline with `rails.verify_x402_eip3009()`.
+- **Stripe Issuing Live Adapter (`rails.py`):** Direct `httpx` client (`create_stripe_issuing_card`, `cancel_stripe_issuing_card`) enforcing `per_authorization` paise spending limits when `STRIPE_API_KEY` is configured.
 - **`UPI_INTENT`:** Scoped `upi://pay?pa=<slug>@numen&pn=...&am=<exact>&cu=INR&tr=<card_id>` URI bound to `scope_hmac`.
 - **Lifecycle:** Supports exact capture, tolerance capture (`tolerance_bps`), partial capture (`allow_partial=True`), explicit void (`POST /api/cards/{id}/void`), automatic expiry reaping (`POST /api/holds/reap`), and atomic partial/full refunds (`POST /api/cards/{id}/refund`).
 
@@ -103,9 +104,9 @@ All monetary flows post balanced integer-paise (`1 INR = 100 paise`) entries int
 
 ## 5. SQLite Schema & Performance Model
 
-`ledger.py` manages **14 tables** in SQLite WAL mode (`PRAGMA locking_mode=EXCLUSIVE; journal_mode=WAL; synchronous=NORMAL; temp_store=MEMORY; cache_size=-32000; mmap_size=134217728; wal_autocheckpoint=10000; foreign_keys=ON`):
+`ledger.py` manages **15 tables** in SQLite WAL mode (`PRAGMA locking_mode=EXCLUSIVE; journal_mode=WAL; synchronous=NORMAL; temp_store=MEMORY; cache_size=-32000; mmap_size=134217728; wal_autocheckpoint=10000; foreign_keys=ON`):
 - **State & Accounting:** `master_vault`, `agent_accounts`, `virtual_cards`, `card_holds`, `transactions`, `refunds`, `ledger_entries`
-- **Security & Governance:** `mandates`, `passkey_challenges`, `agent_keys`, `policy_rules`, `spend_history`, `idempotency_keys`, `audit_events`
+- **Security & Governance:** `mandates`, `passkey_challenges`, `agent_keys`, `signing_keys` (AES-256-GCM encrypted Ed25519 seeds), `policy_rules`, `spend_history`, `idempotency_keys`, `audit_events`
 
 Sub-millisecond latency (`0.391 ms/eval` sync WAL, `0.288 ms/eval` batch group-commit, `21.5 µs` idempotent cache hits, `92,217 checks/s` on the 240-scenario firewall suite) is achieved through:
 - **Shared Exclusive SQLite Pool (`_DBSlot`):** Single persistent connection + `RLock` per DB path, eliminating Win32 lock/unlock syscalls and cross-thread lock contention.

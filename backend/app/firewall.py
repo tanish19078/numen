@@ -55,6 +55,25 @@ class _Telemetry:
 telemetry = _Telemetry()
 def get_telemetry_snapshot() -> dict[str, Any]: return telemetry.snapshot()
 
+_WEBHOOK_HOOK = None
+
+def dispatch_approval_webhook(event_type: str, payload: dict[str, Any]) -> bool:
+    s = core.get_settings()
+    url = s.approval_webhook_url
+    if not url and _WEBHOOK_HOOK is None: return False
+    body = json.dumps({"event": event_type, "data": payload}, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    sig = "sha256=" + hmac.new(s.hmac_secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+    headers = {"Content-Type": "application/json", "X-Numen-Signature": sig}
+    if _WEBHOOK_HOOK is not None:
+        _WEBHOOK_HOOK(url or "hook://local", body, headers)
+        return True
+    try:
+        import httpx
+        httpx.post(url, content=body, headers=headers, timeout=3.0)
+        return True
+    except Exception:
+        return False
+
 TRUSTED_DOMAINS = frozenset({"runpod.io", "aws.amazon.com", "cloud.google.com", "huggingface.co", "openai.com", "anthropic.com", "stripe.com"})
 CANONICAL_DOMAINS = TRUSTED_DOMAINS | frozenset({"datapulse.ai"})
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff\u00ad]+")
@@ -199,7 +218,7 @@ def detect_lookalike_domain(raw_dom: str) -> str | None:
         for c in CANONICAL_DOMAINS:
             if probe != c and (norm == c or _levenshtein(probe, c) <= 2): return c
             cr, nr = c.split(".")[0], probe.split(".")[0].replace("0", "o").replace("1", "l").replace("rn", "m").replace("vv", "w")
-            if len(cr) >= 5 and probe != c and (nr.startswith(cr) or _levenshtein(probe.split(".")[0], cr) <= 1): return c
+            if probe != c and ((len(cr) >= 5 and (nr.startswith(cr) or _levenshtein(probe.split(".")[0], cr) <= 1)) or nr.startswith(f"{cr}-")): return c
     return None
 
 
@@ -318,6 +337,7 @@ def _eval_uncached(req: SpendRequest, db_path: str | None, track_velocity: bool)
     if not budget.passed:
         evt = "STRUCTURING_VELOCITY_BLOCK" if budget.structuring_detected else "BUDGET_OR_LOOP_BLOCK"
         ledger.record_audit_event(tid, agent.agent_id, evt, "BLOCKED", budget.reason, db_path=db_path, now_iso=now_iso)
+        if budget.structuring_detected: dispatch_approval_webhook(evt, {"trace_id": tid, "agent_id": agent.agent_id, "reason": budget.reason, "window_spend_inr": budget.window_spend_inr})
         return _eval_resp(tid, t_s, "BLOCKED", budget.reason, model, r_reason, req, AttriGuardResult.model_construct(drift_score=0.0, world_a_action="Halted", world_b_action="Halted", poisoned_spans=[], injection_detected=False, explanation="Budget block."), _CLEAN_FP, budget, trace)
 
     pol: PolicyEvalResult | None = None
@@ -359,6 +379,7 @@ def _eval_uncached(req: SpendRequest, db_path: str | None, track_velocity: bool)
         ch = PasskeyChallenge.model_construct(challenge_id=fast_id("pk"), agent_id=agent.agent_id, spend_request=req, reason=reason, hidden_liability_inr=fp.hidden_annual_inr if fp.has_trap else req.amount_inr, status="PENDING", created_at=now_iso, resolved_at=None, expires_at=(now + timedelta(seconds=300)).isoformat(), approver_pubkey_b64=None, approver_signature_b64=None)
         ledger.save_passkey_challenge(ch, db_path)
         ledger.record_audit_event(tid, agent.agent_id, "PASSKEY_ESCALATION", "PASSKEY_REQUIRED", ch.reason, db_path=db_path, now_iso=now_iso)
+        dispatch_approval_webhook("PASSKEY_REQUIRED", {"trace_id": tid, "challenge_id": ch.challenge_id, "agent_id": agent.agent_id, "reason": ch.reason, "hidden_liability_inr": ch.hidden_liability_inr})
         return _eval_resp(tid, t_s, "PASSKEY_REQUIRED", ch.reason, model, r_reason, req, ag, fp, budget, trace, camel=camel, ch=ch, pol=pol)
     return _mint_card(tid, t_s, mandate.mandate_id, req, model, r_reason, ag, fp, budget, trace, camel, db_path, pol=pol, now=now, now_ts=now_ts, now_iso=now_iso)
 

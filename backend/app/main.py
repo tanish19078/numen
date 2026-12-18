@@ -81,7 +81,7 @@ def _enforce_auth(request: Request, target_agent_id: str | None = None, require_
 
 @app.get("/")
 def api_root() -> dict[str, Any]:
-    return {"service": "Numen — Layer-2 Agentic Spend Control & AP2 Backend", "version": "1.0.0", "docs": "/docs", "endpoints": {"a2a_card": "/.well-known/agent.json", "a2a_rpc": "/a2a", "mcp_rpc": "/mcp", "health": "/api/health", "evaluate": "/api/spend/evaluate", "batch_evaluate": "/api/spend/batch", "void_card": "/api/cards/{card_id}/void", "refund_card": "/api/cards/{card_id}/refund", "holds": "/api/holds", "reap_holds": "/api/holds/reap", "policies": "/api/policies", "auth_keys": "/api/auth/keys", "signing_keys": "/api/keys", "rotate_key": "/api/keys/rotate", "reconciliation": "/api/reconciliation", "metrics": "/api/metrics", "compliance_proof": "/api/compliance/proof", "stripe_jit_webhook": "/api/webhooks/stripe-issuing", "ledger_entries": "/api/ledger/entries", "audit_verify_chain": "/api/audit/verify-chain"}}
+    return {"service": "Numen — Layer-2 Agentic Spend Control & AP2 Backend", "version": "1.0.0", "docs": "/docs", "endpoints": {"a2a_card": "/.well-known/agent.json", "a2a_rpc": "/a2a", "mcp_rpc": "/mcp", "health": "/api/health", "evaluate": "/api/spend/evaluate", "batch_evaluate": "/api/spend/batch", "void_card": "/api/cards/{card_id}/void", "refund_card": "/api/cards/{card_id}/refund", "holds": "/api/holds", "reap_holds": "/api/holds/reap", "policies": "/api/policies", "auth_keys": "/api/auth/keys", "signing_keys": "/api/keys", "rotate_key": "/api/keys/rotate", "reconciliation": "/api/reconciliation", "metrics": "/api/metrics", "prometheus_metrics": "/metrics", "compliance_proof": "/api/compliance/proof", "stripe_jit_webhook": "/api/webhooks/stripe-issuing", "ledger_entries": "/api/ledger/entries", "audit_verify_chain": "/api/audit/verify-chain"}}
 
 @app.get("/.well-known/agent.json")
 def agent_card() -> dict[str, Any]:
@@ -243,6 +243,25 @@ async def get_reconciliation() -> dict[str, Any]: return ledger.reconcile_vault_
 
 @app.get("/api/metrics")
 async def get_metrics() -> dict[str, Any]: return firewall.get_telemetry_snapshot()
+
+@app.get("/metrics")
+async def prometheus_metrics() -> Response:
+    m, r, v = firewall.get_telemetry_snapshot(), ledger.reconcile_vault_and_ledger(), ledger.get_vault()
+    lines = [
+        "# TYPE numen_evaluations_total counter",
+        *(f'numen_evaluations_total{{decision="{k}"}} {val}' for k, val in m["decisions"].items()),
+        "# TYPE numen_rail_requests_total counter",
+        *(f'numen_rail_requests_total{{rail="{k}"}} {val}' for k, val in m["rails"].items()),
+        "# TYPE numen_eval_latency_ms gauge",
+        f'numen_eval_latency_ms{{quantile="0.5"}} {m["p50_latency_ms"]}',
+        f'numen_eval_latency_ms{{quantile="0.95"}} {m["p95_latency_ms"]}',
+        f'numen_eval_latency_ms{{quantile="0.99"}} {m["p99_latency_ms"]}',
+        f'numen_vault_balance_paise {int(round(v.balance_inr * 100))}',
+        f'numen_vault_reserved_paise {int(round(v.reserved_inr * 100))}',
+        f'numen_vault_variance_paise {r["vault_variance_paise"]}',
+        f'numen_reconciled {1 if r["reconciled"] else 0}',
+    ]
+    return Response(content="\n".join(lines) + "\n", media_type="text/plain; version=0.0.4; charset=utf-8")
 
 @app.get("/api/compliance/proof")
 async def get_compliance_proof(card_id: str | None = None) -> dict[str, Any]: return ledger.export_compliance_bundle(card_id)

@@ -32,7 +32,7 @@ Measured locally on Windows Python 3.12 against the full 6-layer backend (`pytes
 | **Idempotent Cache Hits** (RAM mirror) | **`0.0215 ms / eval`** (`46,453 req/s`) |
 | **240-Scenario Firewall Benchmark** (with C11 native kernel) | **`2.60 ms` total** (`92,217 checks/s` · `p50 = 0.009 ms`, `p95 = 0.013 ms`) |
 | **Firewall Accuracy (240 cases)** | **100.0%** sub-limit injection block rate · **0** false positives · **₹0.00** post-settlement bleed |
-| **Test Suite** | **13/13 passed in `0.96 s`** (all 6 layers, group-commit batch & 3-way reconciliation) |
+| **Test Suite** | **24/24 passed** across 5 suites (core, Phase 1 DevX, Phase 2 Hardening, Phase 3 Live Rails, Phase 4 Adversarial Red-Team & 500-op Fuzz) |
 
 ---
 
@@ -45,7 +45,13 @@ Measured locally on Windows Python 3.12 against the full 6-layer backend (`pytes
 | `backend/app/ledger.py` | Shared exclusive SQLite WAL pool (`_DBSlot`), authoritative RAM state mirror (`_MemState`), RAM velocity ring, group-commit `batch_transaction`, 14 tables, two-phase `card_holds`, partial capture & refunds, 3-way reconciliation, compliance proofs. |
 | `backend/app/firewall.py` | Native C11-accelerated quorum (`Budget`, `Anti-Structuring`, `PolicyEngine`, `CaMeL`, `AttriGuard`, `FinePrint`), `batch_evaluate_spend_requests`, Gemini Flash/Pro router, SSE broadcaster, ring-buffer telemetry, 240-case suite. |
 | `backend/app/main.py` | Async Rust-JSON FastAPI REST endpoints (including `POST /api/spend/batch`), scoped agent auth (`_enforce_auth`), SSE `/api/stream`, MCP `/mcp`, A2A `/.well-known/agent.json` & `/a2a`, Stripe JIT webhook. |
-| `backend/tests/test_numen_core.py` | 13 consolidated end-to-end tests covering AP2 crypto, evasion defenses, holds, anti-structuring, auth/rotation, policies, multi-rail/refunds, group-commit batching, and 3-way reconciliation. |
+| `backend/app/sdk.py` | Python SDK (`NumenClient`, `@guard_spend` decorator, offline receipt verification, OpenAI/Anthropic tool export). |
+| `backend/app/mcp_stdio.py` | Standard stdio JSON-RPC 2.0 MCP server (`numen-mcp`) for Claude Desktop, Cursor & local agent runtimes. |
+| `backend/app/cli.py` | CLI (`numen serve`, `numen mcp`, `numen bench`, `numen reconcile`, `numen proof`). |
+| `backend/app/rails.py` | Live Stripe Issuing HTTP adapter + exact Ethereum Keccak-256 & SECP256K1 EIP-712/EIP-3009 x402 USDC signing. |
+| `Dockerfile` / `docker-compose.yml` | Multi-stage slim Python 3.12 container compiling `_numen_native.so` with persistent `/data/numen.db`. |
+| `.github/workflows/ci.yml` | GitHub Actions CI compiling C11 native accelerator, running full pytest suite & enforcing latency budgets. |
+| `backend/tests/` | 24 end-to-end tests: core 6 layers, SDK/stdio MCP/CLI, RBAC/keystore/rate-limits, Keccak/EIP-3009/Stripe, red-team evasion, 12-thread races & 500-op fuzzing. |
 | `docs/ARCHITECTURE.md` | Detailed 6-layer architecture, Mermaid request pipeline, double-entry math, SQLite schema, and threat model. |
 
 ---
@@ -128,6 +134,13 @@ All settings are read once via `@lru_cache` in `core.get_settings()` (optionally
 | `STRIPE_WEBHOOK_SECRET` | `whsec_numen_dev_stripe_jit_secret` | HMAC secret verifying `Stripe-Signature` on `/api/webhooks/stripe-issuing`. |
 | `NUMEN_REQUIRE_DOM_ATTESTATION` | `false` | Require valid `dom_attestation_hmac` on every spend request. |
 | `NUMEN_REQUIRE_AUTH` | `false` | Require scoped `X-Agent-Key` / `Bearer` auth and signed Passkey approvals globally. |
+| `NUMEN_ADMIN_KEY` | `""` | Bootstrap admin API key for RBAC-protected admin routes (`/api/auth/keys`, `/api/keys/rotate`, `/api/policies`, `/api/reset`). |
+| `NUMEN_MAX_BATCH_SIZE` | `500` | Maximum requests accepted per `POST /api/spend/batch` call. |
+| `NUMEN_RATE_LIMIT_RPM` | `0` | Per-key/IP sliding-window requests-per-minute cap (`0` = unlimited). |
+| `STRIPE_API_KEY` | `""` | Optional Stripe Issuing API key for live virtual card creation/cancellation. |
+| `STRIPE_CARDHOLDER_ID` | `""` | Stripe Issuing cardholder ID when using live Stripe Issuing. |
+| `NUMEN_EVM_PRIVATE_KEY_HEX` | `""` | Optional 32-byte hex SECP256K1 key for EVM EIP-712/EIP-3009 x402 USDC signing. |
+| `NUMEN_APPROVAL_WEBHOOK_URL` | `""` | Optional webhook URL receiving HMAC-signed (`X-Numen-Signature`) Passkey & structuring alerts. |
 
 ---
 
@@ -139,7 +152,7 @@ All settings are read once via `@lru_cache` in `core.get_settings()` (optionally
 | **Spend & Mandates** | `POST /api/spend/evaluate`, `POST /api/spend/batch`, `POST /api/mandates`, `POST /api/mandates/{id}/verify-tamper`, `POST /api/mandates/verify-chain/{pm_id}`, `POST /api/agents/{id}/toggle-status`, `POST /api/passkeys/{id}/resolve` |
 | **Cards, Holds & Refunds** | `POST /api/cards/{id}/charge`, `POST /api/cards/{id}/void`, `POST /api/cards/{id}/refund`, `GET /api/holds`, `POST /api/holds/reap` |
 | **Auth, Keys & Policies** | `POST /api/auth/keys`, `GET /api/keys`, `POST /api/keys/rotate`, `POST /api/policies`, `GET /api/policies`, `DELETE /api/policies/{id}` |
-| **Ops, Ledger & Proofs** | `GET /api/ledger/entries`, `GET /api/audit/verify-chain`, `GET /api/reconciliation`, `GET /api/metrics`, `GET /api/compliance/proof`, `POST /api/benchmarks/run` |
+| **Ops, Ledger & Proofs** | `GET /api/ledger/entries`, `GET /api/audit/verify-chain`, `GET /api/reconciliation`, `GET /api/metrics`, `GET /metrics` (Prometheus), `GET /api/compliance/proof`, `POST /api/benchmarks/run` |
 | **Agent Protocols & Rails** | `POST /mcp` (`request_scoped_card`, `get_agent_allowance`, `settle_ephemeral_card`, `void_ephemeral_card`), `GET /.well-known/agent.json`, `POST /a2a` (`tasks/send` arbitrage), `POST /api/webhooks/stripe-issuing` |
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete system architecture, double-entry accounting invariants, SQLite schema, and threat model.

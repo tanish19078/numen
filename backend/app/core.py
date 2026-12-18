@@ -57,6 +57,7 @@ class Settings:
     signing_seed_hex: str; stripe_webhook_secret: str; require_dom_attestation: bool; require_auth: bool = False
     admin_api_key: str = ""; max_batch_size: int = 500; rate_limit_rpm: int = 0
     stripe_api_key: str = ""; stripe_cardholder_id: str = ""; evm_private_key_hex: str = ""
+    approval_webhook_url: str = ""
 
 
 @lru_cache(maxsize=1)
@@ -87,6 +88,7 @@ def get_settings() -> Settings:
         stripe_api_key=os.getenv("STRIPE_API_KEY", "").strip(),
         stripe_cardholder_id=os.getenv("STRIPE_CARDHOLDER_ID", "").strip(),
         evm_private_key_hex=os.getenv("NUMEN_EVM_PRIVATE_KEY_HEX", "").strip(),
+        approval_webhook_url=os.getenv("NUMEN_APPROVAL_WEBHOOK_URL", "").strip(),
     )
 
 
