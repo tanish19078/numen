@@ -126,7 +126,7 @@ def _ensure_mem(slot: _DBSlot) -> _MemState:
         agents[r["agent_id"]] = _AgentMem(acc, IntentMandate.model_validate_json(r["m_json"]) if r["m_json"] else None, rp)
     lh = c.execute("SELECT event_hash FROM audit_events ORDER BY seq_id DESC LIMIT 1").fetchone()
     pol = [PolicyRule.model_validate_json(r["payload_json"]) for r in c.execute("SELECT payload_json FROM policy_rules ORDER BY created_at ASC").fetchall()]
-    idem = {(r["agent_id"], r["idempotency_key"]): r["response_json"] for r in c.execute("SELECT agent_id, idempotency_key, response_json FROM idempotency_keys").fetchall()}
+    idem = {(r["agent_id"], r["idempotency_key"]): (None, r["response_json"]) for r in c.execute("SELECT agent_id, idempotency_key, response_json FROM idempotency_keys").fetchall()}
     slot.mem = _MemState(v_bal, sum(rmap.values()), agents, lh["event_hash"] if lh else _GENESIS_HASH, min(exps) if exps else float("inf"), pol, idem)
     return slot.mem
 
@@ -313,12 +313,57 @@ def list_holds(limit: int = 50, status: str | None = None, db_path: str | None =
 
 def get_idempotent_evaluation(aid: str, key: str, db_path: str | None = None) -> str | None:
     slot = _get_slot(db_path)
+    with slot.lock:
+        ent = _ensure_mem(slot).idempotency.get((aid, key))
+        return ent[1] if ent else None
+
+def get_idempotent_fast(aid: str, key: str, db_path: str | None = None):
+    slot = _get_slot(db_path)
     with slot.lock: return _ensure_mem(slot).idempotency.get((aid, key))
-def save_idempotent_evaluation(aid: str, key: str, rj: str, db_path: str | None = None) -> None:
+
+def save_idempotent_evaluation(aid: str, key: str, rj: str, db_path: str | None = None, obj=None) -> None:
     slot = _get_slot(db_path)
     with slot.lock:
         slot.conn.execute("INSERT OR IGNORE INTO idempotency_keys VALUES (?, ?, ?, ?)", (aid, key, rj, datetime.now(timezone.utc).isoformat())); _commit(slot)
-        if slot.mem is not None: slot.mem.idempotency.setdefault((aid, key), rj)
+        if slot.mem is not None: slot.mem.idempotency.setdefault((aid, key), (obj, rj))
+
+def bulk_mint_holds_atomic(items: list[tuple[CartMandate, PaymentMandate, VirtualCard, tuple[str, str, str, str]]], db_path: str | None = None, now_ts: float | None = None, now_iso: str | None = None) -> list[tuple[bool, str]]:
+    """Persist N minted cards + holds + double-entry ledger + hash-chained audits in 5 bulk executemany() calls + 1 COMMIT."""
+    if not items: return []
+    slot, nt, ts = _get_slot(db_path), time.time() if now_ts is None else now_ts, now_iso or datetime.now(timezone.utc).isoformat()
+    ttl = get_settings().card_ttl_seconds
+    with slot.lock:
+        _reap_expired_holds(slot, now_iso=ts, now_ts=nt); mem = _ensure_mem(slot)
+        m_rows, c_rows, h_rows, l_rows, a_rows, out = [], [], [], [], [], []
+        nh = mem.last_audit_hash
+        for cm, pm, card, ainfo in items:
+            amt_p = int(round(card.exact_amount_inr * 100)); am = mem.agents.get(card.agent_id)
+            if not am or am.account.status != "ACTIVE" or (am.account.daily_limit_inr - am.account.spent_today_inr - am.reserved_paise / 100.0) + 1e-6 < card.exact_amount_inr:
+                out.append((False, "RESERVATION_EXCEEDS_DAILY_LIMIT")); continue
+            if (mem.vault_balance_paise - mem.vault_reserved_paise) < amt_p:
+                out.append((False, "RESERVATION_EXCEEDS_VAULT_FUNDS")); continue
+            mem.vault_reserved_paise += amt_p; am.reserved_paise += amt_p
+            am.account = am.account.model_copy(update={"reserved_inr": round(am.reserved_paise / 100.0, 2)})
+            m_rows.append((cm.cart_id, "CART", card.agent_id, cm.model_dump_json(), cm.issued_at))
+            m_rows.append((pm.payment_mandate_id, "PAYMENT", card.agent_id, pm.model_dump_json(), pm.issued_at))
+            c_rows.append((card.card_id, card.agent_id, card.model_dump_json(), card.status, card.created_at, card.expires_at))
+            h_rows.append((fast_id("hold"), card.card_id, card.agent_id, amt_p, "HELD", card.created_at, card.expires_at, None))
+            l_rows.append((fast_id("le"), f"hold_{card.card_id}", DEFAULT_VAULT_ID, "DEBIT", amt_p, ts))
+            l_rows.append((fast_id("le"), f"hold_{card.card_id}", f"hold:{card.card_id}", "CREDIT", amt_p, ts))
+            prev = nh; nh = _audit_hash(prev, ainfo[0], card.agent_id, ainfo[1], ainfo[2], ainfo[3], ts)
+            a_rows.append((fast_id("evt"), ainfo[0], card.agent_id, ainfo[1], ainfo[2], ainfo[3], "{}", prev, nh, ts))
+            out.append((True, "HELD"))
+        if m_rows:
+            c = slot.conn
+            if not slot.in_batch: c.execute("BEGIN IMMEDIATE;")
+            c.executemany("INSERT OR REPLACE INTO mandates VALUES (?, ?, ?, ?, ?)", m_rows)
+            c.executemany("INSERT OR REPLACE INTO virtual_cards VALUES (?, ?, ?, ?, ?, ?)", c_rows)
+            c.executemany("INSERT INTO card_holds VALUES (?, ?, ?, ?, ?, ?, ?, ?)", h_rows)
+            c.executemany("INSERT INTO ledger_entries (entry_id, tx_id, account_id, direction, amount_paise, currency, created_at) VALUES (?, ?, ?, ?, ?, 'INR', ?)", l_rows)
+            c.executemany("INSERT INTO audit_events (event_id, trace_id, agent_id, event_type, decision, summary, metadata_json, prev_hash, event_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", a_rows)
+            _commit(slot); mem.last_audit_hash = nh
+            if nt + ttl < mem.next_expiry_ts: mem.next_expiry_ts = nt + ttl
+    return out
 
 def settle_card_atomic(card: VirtualCard, amt_inr: float, db_path: str | None = None) -> tuple[bool, str, MasterVault | None]:
     slot, ts, amt = _get_slot(db_path), datetime.now(timezone.utc).isoformat(), round(float(amt_inr), 2)
