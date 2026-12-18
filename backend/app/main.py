@@ -147,6 +147,9 @@ def remove_policy(rule_id: str, request: Request):
 @app.post("/api/spend/evaluate")
 async def evaluate_spend(request: Request) -> Response:
     req = _parse(SpendRequest, await request.body()); _enforce_auth(request, req.agent_id)
+    if req.idempotency_key:
+        ent = ledger.get_idempotent_fast(req.agent_id, req.idempotency_key)
+        if ent is not None: return Response(content=ent[1], media_type="application/json")
     try: return Response(content=firewall.evaluate_spend_request(req).model_dump_json(), media_type="application/json")
     except ValueError as e: raise HTTPException(400, str(e)) from e
 

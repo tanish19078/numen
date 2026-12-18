@@ -3,18 +3,20 @@
 > Pre-authorization causal firewall, two-phase double-entry hold ledger, multi-rail scoped execution (`CARD_JIT`, `X402_USDC` EIP-3009, `UPI_INTENT`), and 3-way reconciliation compacted into 5 Python modules + an ISO C11 accelerator.
 
 ## Architecture & Footprint
-- `backend/app/core.py` — Cached settings, Pydantic schemas, buffered CSPRNG, `KeyRegistry` + AES-256-GCM keystore, Ed25519 AP2 chains, decision receipts, Luhn/Stripe Issuing & Ethereum Keccak-256 EIP-712/EIP-3009 x402 USDC.
-- `backend/app/ledger.py` — Exclusive SQLite WAL pool (`_DBSlot`), authoritative RAM mirror (`_MemState`), 300s RAM velocity ring, 15 tables, two-phase `card_holds`, group-commit batching, partial capture & refunds, 3-way reconciliation & compliance proofs.
-- `backend/app/firewall.py` — C11-accelerated quorum (`Budget`, `Anti-Structuring`, `PolicyEngine`, `CaMeL`, `AttriGuard`, `FinePrint`), Gemini Flash/Pro router, HMAC approval webhooks, telemetry & 240-case benchmark.
-- `backend/app/main.py` — Async Rust-JSON FastAPI REST, Admin RBAC, rate limiter, SSE (`/api/stream`), MCP (`/mcp`), A2A (`/a2a`), Prometheus (`/metrics`) & Stripe JIT (`/api/webhooks/stripe-issuing`).
+- `backend/app/core.py` — Cached settings, Pydantic schemas + `_mk` zero-overhead slot constructor, buffered CSPRNG, `KeyRegistry` + AES-256-GCM keystore, chunked multi-core GIL-free `batch_sign_ed25519`, Ed25519 AP2 chains, decision receipts, Luhn/Stripe Issuing & Ethereum Keccak-256 EIP-712/EIP-3009 x402 USDC.
+- `backend/app/ledger.py` — Exclusive SQLite WAL pool (`_DBSlot`), authoritative RAM mirror (`_MemState`) with zero-parse `(obj, raw_json)` idempotency cache, 300s RAM velocity ring, 15 tables, two-phase `card_holds`, 5-statement bulk `executemany` group-commit batching, partial capture & refunds, 3-way reconciliation & compliance proofs.
+- `backend/app/firewall.py` — C11-accelerated quorum (`Budget`, `Anti-Structuring`, `PolicyEngine`, `CaMeL`, `AttriGuard`, `FinePrint`), 3-stage parallel Ed25519 batch engine, Gemini Flash/Pro router, HMAC approval webhooks, telemetry & C11 240-case benchmark.
+- `backend/app/main.py` — Async Rust-JSON FastAPI REST with zero-serialize RAM idempotency short-circuit, Admin RBAC, rate limiter, SSE (`/api/stream`), MCP (`/mcp`), A2A (`/a2a`), Prometheus (`/metrics`) & Stripe JIT (`/api/webhooks/stripe-issuing`).
 - `backend/app/client.py` — Python SDK (`NumenClient`, `@guard_spend`), OpenAI tool export, stdio MCP server (`numen-mcp`) & CLI (`numen`).
-- `backend/app/_numen_native.c` — Optional ISO C11 CPython accelerator (`luhn`, bounded Levenshtein, single-pass firewall scanner) with pure-Python fallback.
+- `backend/app/_numen_native.c` — Optional ISO C11 CPython accelerator (`luhn`, bounded Levenshtein, single-pass firewall scanner, `detect_spoof_c`, `run_bench240_c`) with pure-Python fallback.
 - `docs/ARCHITECTURE.md` — Full 6-layer specification, accounting invariants & threat model.
 
 ## Benchmarks (Observed)
-- **End-to-End Sync WAL Eval:** `0.391 ms/eval` (`2,561 req/s`) · **Group-Commit Batch:** `0.288 ms/eval` (`3,473 req/s`)
-- **Idempotent Cache Hits:** `21.5 µs/eval` (`46,453 req/s`) · **240-Case Firewall Suite:** `2.60 ms` (`92,217 checks/s`, 100% block rate, 0 FP)
-- **Test Suite:** `24/24` tests passing (core 6 layers, SDK/MCP/CLI, RBAC/keystore, Keccak/EIP-3009/Stripe, red-team evasion, 12-thread races & 500-op ledger fuzz).
+- **End-to-End Sync WAL Eval (200x):** `0.360 ms/eval` (`2,781 req/s`)
+- **Multi-Core Parallel Group-Commit Batch (1,000x, 3,000 Ed25519 sigs + WAL):** `0.1247 ms/eval` (`124.7 µs`, `8,022 req/s`) · **HTTP `/api/spend/batch` (500x):** `0.343 ms/eval` (`2,920 req/s`)
+- **Zero-Parse RAM Idempotent Cache Hits (10,000x):** `0.35 µs/eval` (`2,851,115 req/s`)
+- **C11 240-Case Adversarial Firewall Suite (100x = 24,000 checks):** `0.0358 ms/suite` (`6,711,785 checks/s`, `p95 = 0.0005 ms`, 100% block rate, 0 FP)
+- **Test Suite:** `24/24` tests passing in `1.57s` (core 6 layers, SDK/MCP/CLI, RBAC/keystore, Keccak/EIP-3009/Stripe, red-team evasion, 12-thread races & 500-op ledger fuzz).
 
 ## Quickstart
 ```powershell

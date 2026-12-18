@@ -168,15 +168,22 @@ def _mk(cls: type, d: dict[str, Any], fs: frozenset[str]):
     return m
 
 _FS = {cls: frozenset(cls.model_fields) for cls in (MasterVault, AgentAccount, CartMandate, PaymentMandate, AttriGuardResult, FinePrintResult, BudgetCheckResult, CaMeLProvenanceResult, PolicyEvalResult, VirtualCard, PasskeyChallenge, A2AMessage, RailInstrument, EvaluationResponse, MerchantChargeResponse, VoidCardResponse, RefundResponse, AuditEvent, BenchmarkSummary)}
-_CRYPTO_POOL = ThreadPoolExecutor(max_workers=min(16, os.cpu_count() or 4))
+_CRYPTO_WORKERS = min(16, os.cpu_count() or 4)
+_CRYPTO_POOL = ThreadPoolExecutor(max_workers=_CRYPTO_WORKERS)
 
 def batch_sign_ed25519(raw_list: list[bytes]) -> list[tuple[str, str, str]]:
-    be = _KEY_REGISTRY.active(); pub = be.public_key_b64()
-    if len(raw_list) < 4:
-        return [(hashlib.sha256(r).hexdigest(), base64.b64encode(be.sign(r)).decode("ascii"), pub) for r in raw_list]
-    def _one(r: bytes) -> tuple[str, str, str]:
-        return hashlib.sha256(r).hexdigest(), base64.b64encode(be.sign(r)).decode("ascii"), pub
-    return list(_CRYPTO_POOL.map(_one, raw_list))
+    be, n = _KEY_REGISTRY.active(), len(raw_list); pub = be.public_key_b64()
+    sign_fn, sha256, b64e = be.sign, hashlib.sha256, base64.b64encode
+    if n < 24:
+        return [(sha256(r).hexdigest(), b64e(sign_fn(r)).decode("ascii"), pub) for r in raw_list]
+    w = min(_CRYPTO_WORKERS, max(2, n // 12))
+    step = (n + w - 1) // w
+    def _chunk(sl: list[bytes]) -> list[tuple[str, str, str]]:
+        return [(sha256(r).hexdigest(), b64e(sign_fn(r)).decode("ascii"), pub) for r in sl]
+    out: list[tuple[str, str, str]] = []
+    for part in _CRYPTO_POOL.map(_chunk, [raw_list[i:i + step] for i in range(0, n, step)]):
+        out.extend(part)
+    return out
 
 
 class SignerBackend(ABC):
