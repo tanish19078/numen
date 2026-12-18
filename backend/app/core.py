@@ -56,6 +56,7 @@ class Settings:
     card_ttl_seconds: int; drift_threshold: float; hmac_secret: str
     signing_seed_hex: str; stripe_webhook_secret: str; require_dom_attestation: bool; require_auth: bool = False
     admin_api_key: str = ""; max_batch_size: int = 500; rate_limit_rpm: int = 0
+    stripe_api_key: str = ""; stripe_cardholder_id: str = ""; evm_private_key_hex: str = ""
 
 
 @lru_cache(maxsize=1)
@@ -83,6 +84,9 @@ def get_settings() -> Settings:
         admin_api_key=os.getenv("NUMEN_ADMIN_KEY", "").strip(),
         max_batch_size=int(os.getenv("NUMEN_MAX_BATCH_SIZE", "500")),
         rate_limit_rpm=int(os.getenv("NUMEN_RATE_LIMIT_RPM", "0")),
+        stripe_api_key=os.getenv("STRIPE_API_KEY", "").strip(),
+        stripe_cardholder_id=os.getenv("STRIPE_CARDHOLDER_ID", "").strip(),
+        evm_private_key_hex=os.getenv("NUMEN_EVM_PRIVATE_KEY_HEX", "").strip(),
     )
 
 
@@ -423,10 +427,8 @@ def mint_scoped_virtual_card(agent_id: str, merchant_name: str, merchant_mcc: st
 
 def build_rail_instrument(rail: PaymentRail, card: VirtualCard, merchant_domain: str) -> RailInstrument:
     if rail == "X402_USDC":
-        usdc = round(card.exact_amount_inr / 84.0, 6)
-        raw = f"x402|{card.card_id}|{merchant_domain.lower()}|{usdc}|{card.expires_at}".encode("utf-8")
-        sig = base64.b64encode(_KEY_REGISTRY.active().sign(raw)).decode("ascii")
-        payload = {"scheme": "x402-exact-usdc", "network": "base", "usdc_amount": usdc, "fx_inr_per_usdc": 84.0, "payee": merchant_domain.lower(), "valid_before": card.expires_at, "x_payment_signature": sig}
+        from . import rails
+        payload = rails.sign_x402_eip3009(card.card_id, merchant_domain.lower(), card.exact_amount_inr, card.expires_at, get_settings().evm_private_key_hex)
     elif rail == "UPI_INTENT":
         slug = "".join(c for c in card.merchant_name.lower() if c.isalnum())[:18] or "merchant"
         uri = f"upi://pay?pa={slug}@numen&pn={card.merchant_name.replace(' ', '%20')}&am={card.exact_amount_inr:.2f}&cu=INR&tr={card.card_id}"
