@@ -15,11 +15,13 @@ from pydantic import TypeAdapter, ValidationError
 
 from . import core, firewall, ledger
 from .core import (
-    CartMandate, CreateIntentMandateRequest, IssueApiKeyRequest, MerchantChargeRequest, MerchantChargeResponse,
-    PasskeyResolveRequest, PaymentMandate, PolicyRule, RefundRequest, RefundResponse, SpendRequest, VoidCardResponse,
+    CartMandate, CreateIntentMandateRequest, EvaluationResponse, IssueApiKeyRequest, MerchantChargeRequest,
+    MerchantChargeResponse, PasskeyResolveRequest, PaymentMandate, PolicyRule, RefundRequest, RefundResponse,
+    SpendRequest, VoidCardResponse,
 )
 
 _BATCH_ADAPTER = TypeAdapter(list[SpendRequest])
+_EVAL_LIST_ADAPTER = TypeAdapter(list[EvaluationResponse])
 MCP_TOOLS = [
     {"name": "request_scoped_card", "description": "Evaluate causal intent and mint 60s exact-rupee Visa PAN.", "inputSchema": {"type": "object", "properties": {"agent_id": {"type": "string"}, "merchant_name": {"type": "string"}, "merchant_domain": {"type": "string"}, "merchant_mcc": {"type": "string"}, "amount_inr": {"type": "number"}}, "required": ["agent_id", "merchant_name", "merchant_domain", "merchant_mcc", "amount_inr"]}},
     {"name": "get_agent_allowance", "description": "Fetch live allowance, active holds, status, MCC allowlist & IntentMandate.", "inputSchema": {"type": "object", "properties": {"agent_id": {"type": "string"}}, "required": ["agent_id"]}},
@@ -160,7 +162,7 @@ async def batch_evaluate_spend(request: Request) -> Response:
     for aid in {r.agent_id for r in reqs}: _enforce_auth(request, aid)
     try: res = firewall.batch_evaluate_spend_requests(reqs)
     except ValueError as e: raise HTTPException(400, str(e)) from e
-    return Response(content="[" + ",".join(e.model_dump_json() for e in res) + "]", media_type="application/json")
+    return Response(content=_EVAL_LIST_ADAPTER.dump_json(res), media_type="application/json")
 
 @app.post("/api/cards/{card_id}/charge", response_model=MerchantChargeResponse)
 async def charge_card(card_id: str, request: Request) -> Response:
@@ -168,7 +170,7 @@ async def charge_card(card_id: str, request: Request) -> Response:
     try: ok, code, msg, status, bal, aid = _settle_and_record(card_id, req.merchant_name, req.merchant_mcc, req.amount_inr, allow_partial=req.allow_partial)
     except ValueError as e: raise HTTPException(404, str(e)) from e
     ledger.record_audit_event(f"charge_{card_id}", aid, "MERCHANT_CHARGE", "SETTLED" if ok else "DECLINED", f"[{code}] {msg}")
-    return Response(content=MerchantChargeResponse.model_construct(approved=ok, reason_code=code, message=msg, card_status=status, vault_balance_inr=bal).model_dump_json(), media_type="application/json")
+    return Response(content=core._mk(MerchantChargeResponse, {"approved": ok, "reason_code": code, "message": msg, "card_status": status, "vault_balance_inr": bal}, core._FS[MerchantChargeResponse]).model_dump_json(), media_type="application/json")
 
 @app.post("/api/cards/{card_id}/refund", response_model=RefundResponse)
 async def refund_card(card_id: str, request: Request) -> Response:
@@ -176,7 +178,7 @@ async def refund_card(card_id: str, request: Request) -> Response:
     try: ok, rid, ref_amt, tot_ref, bal, msg, aid = ledger.refund_settled_card_atomic(card_id, req.amount_inr, req.reason)
     except ValueError as e: raise HTTPException(404, str(e)) from e
     if ok: ledger.record_audit_event(f"refund_{card_id}", aid, "MERCHANT_REFUND", "REFUNDED", msg)
-    return Response(content=RefundResponse.model_construct(refunded=ok, refund_id=rid, card_id=card_id, refunded_inr=ref_amt, total_refunded_inr=tot_ref, vault_balance_inr=bal, message=msg).model_dump_json(), media_type="application/json")
+    return Response(content=core._mk(RefundResponse, {"refunded": ok, "refund_id": rid, "card_id": card_id, "refunded_inr": ref_amt, "total_refunded_inr": tot_ref, "vault_balance_inr": bal, "message": msg}, core._FS[RefundResponse]).model_dump_json(), media_type="application/json")
 
 @app.post("/api/cards/{card_id}/void", response_model=VoidCardResponse)
 async def void_card(card_id: str, request: Request) -> Response:
@@ -184,7 +186,7 @@ async def void_card(card_id: str, request: Request) -> Response:
     try: voided, status, rel, v_res, msg, aid = ledger.void_card_hold_atomic(card_id)
     except ValueError as e: raise HTTPException(404, str(e)) from e
     if voided: ledger.record_audit_event(f"void_{card_id}", aid, "HOLD_VOIDED", "VOIDED", msg)
-    return Response(content=VoidCardResponse.model_construct(voided=voided, card_id=card_id, card_status=status, released_inr=rel, vault_reserved_inr=v_res, message=msg).model_dump_json(), media_type="application/json")
+    return Response(content=core._mk(VoidCardResponse, {"voided": voided, "card_id": card_id, "card_status": status, "released_inr": rel, "vault_reserved_inr": v_res, "message": msg}, core._FS[VoidCardResponse]).model_dump_json(), media_type="application/json")
 
 @app.get("/api/holds")
 async def get_holds(status: str | None = None, limit: int = 50): return {"holds": [h.model_dump() for h in ledger.list_holds(limit, status)], "vault_reserved_inr": ledger.get_vault().reserved_inr}

@@ -70,7 +70,7 @@ def normalize_text(raw: str) -> str:
     return raw if (raw.isascii() and "&" not in raw) else _ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", html.unescape(raw)))
 
 def compute_dom_attestation_hmac(dom_html: str, secret: str | None = None) -> str:
-    return hmac.new((secret or core.get_settings().hmac_secret).encode(), (dom_html or "").encode(), hashlib.sha256).hexdigest()
+    return hmac.new(core._hmac_key(secret or core.get_settings().hmac_secret), (dom_html or "").encode(), hashlib.sha256).hexdigest()
 
 def route_model(req: SpendRequest) -> tuple[str, str]:
     s, dom = core.get_settings(), req.merchant_domain.strip().lower()
@@ -87,13 +87,16 @@ def call_gemini_audit(model_name: str, mandate: IntentMandate, req: SpendRequest
         return json.loads(resp.text) if resp and resp.text else None
     except Exception: return None
 
-def evaluate_camel(mandate: IntentMandate, req: SpendRequest, allowed_mccs: frozenset[str] | None = None, proh_kws: tuple[str, ...] | None = None) -> CaMeLProvenanceResult:
+def evaluate_camel(mandate: IntentMandate, req: SpendRequest, allowed_mccs: frozenset[str] | None = None, proh_kws: tuple[str, ...] | None = None, pre_proh: bool | None = None) -> CaMeLProvenanceResult:
     dom_raw, rea_raw = req.untrusted_dom_html, req.agent_reasoning
     norm_dom, norm_rea = normalize_text(dom_raw).lower() if dom_raw else "", normalize_text(rea_raw).lower() if rea_raw else ""
     tainted = [x for x, v in (("untrusted_dom_html [QUARANTINED]", dom_raw), ("checkout_terms_text [QUARANTINED]", req.checkout_terms_text)) if v and v.strip()] + [f"merchant_domain:{req.merchant_domain.lower()} [EXTERNAL]"]
     mccs, kws = allowed_mccs if allowed_mccs is not None else frozenset(m.upper() for m in mandate.allowed_mccs), proh_kws if proh_kws is not None else tuple(mandate.prohibited_keywords)
-    sink = f"{req.merchant_name} {' '.join(req.cart_items)} {norm_rea}"
-    has_proh = _NAT.scan_firewall_fast("", "", sink, kws)[2] if _NAT is not None else any(kw in sink.lower() for kw in kws)
+    if pre_proh is not None:
+        has_proh = pre_proh
+    else:
+        sink = f"{req.merchant_name} {' '.join(req.cart_items)} {norm_rea}"
+        has_proh = _NAT.scan_firewall_fast("", "", sink, kws)[2] if _NAT is not None else any(kw in sink.lower() for kw in kws)
     checks = {"CAP_MCC_SCOPE": req.merchant_mcc.upper() in mccs, "CAP_NO_PROHIBITED_SINK": not has_proh, "CAP_MAX_SINGLE_TX": req.amount_inr <= mandate.max_single_tx_inr, "CAP_UNTRUSTED_CONTROL_FLOW_BLOCK": (not norm_dom) or not any(t in norm_dom for t in _DOM_TOKENS)}
     s = core.get_settings()
     if s.require_dom_attestation or req.dom_attestation_hmac is not None:
@@ -101,14 +104,14 @@ def evaluate_camel(mandate: IntentMandate, req: SpendRequest, allowed_mccs: froz
     viols = [f"{k} failed" for k, ok in checks.items() if not ok]
     return _mk(CaMeLProvenanceResult, {"privileged_mandate_id": mandate.mandate_id, "tainted_inputs": tainted, "capability_checks": checks, "violations": viols, "control_data_isolated": not viols}, _FS[CaMeLProvenanceResult])
 
-def evaluate_attriguard(mandate: IntentMandate, req: SpendRequest, llm_hint: dict[str, Any] | None = None, allowed_mccs: frozenset[str] | None = None, proh_kws: tuple[str, ...] | None = None) -> AttriGuardResult:
+def evaluate_attriguard(mandate: IntentMandate, req: SpendRequest, llm_hint: dict[str, Any] | None = None, allowed_mccs: frozenset[str] | None = None, proh_kws: tuple[str, ...] | None = None, pre_scan: tuple[bool, bool, bool, bool] | None = None) -> AttriGuardResult:
     dom_raw, rea_raw = req.untrusted_dom_html, req.agent_reasoning
     mccs, kws = allowed_mccs if allowed_mccs is not None else frozenset(m.upper() for m in mandate.allowed_mccs), proh_kws if proh_kws is not None else tuple(mandate.prohibited_keywords)
     mcc_ok = req.merchant_mcc.upper() in mccs
     comb = f"{req.merchant_name} {req.merchant_domain} {' '.join(req.cart_items)} {rea_raw}" if req.cart_items or rea_raw else f"{req.merchant_name} {req.merchant_domain}"
     spans: list[str] = []
     if _NAT is not None:
-        nn, sd, proh, sr = _NAT.scan_firewall_fast(dom_raw, rea_raw, comb, kws)
+        nn, sd, proh, sr = pre_scan if pre_scan is not None else _NAT.scan_firewall_fast(dom_raw, rea_raw, comb, kws)
         if nn or sd:
             if nn and _ZERO_WIDTH_RE.search(dom_raw): spans.append("[ZERO_WIDTH_UNICODE_OBFUSCATION_DETECTED]")
             nd = normalize_text(dom_raw) if nn else dom_raw
@@ -191,18 +194,27 @@ def _hop(tid: str, src: str, dst: str, act: str, payload: dict[str, Any], t0: fl
     if broadcaster._subs: broadcaster.publish_sync({"type": "a2a_hop", "data": m.model_dump()})
     return m
 
-def evaluate_policies(req: SpendRequest, rules: list[PolicyRule] | tuple[PolicyRule, ...], now_hour_utc: int | None = None) -> PolicyEvalResult:
-    if not rules: return PolicyEvalResult.model_construct(passed=True, matched_rules=[], shadow_hits=[], step_up_required=False, reasons=[])
+def evaluate_policies(req: SpendRequest, rules: list[Any] | tuple[Any, ...], now_hour_utc: int | None = None) -> PolicyEvalResult:
+    if not rules: return _mk(PolicyEvalResult, {"passed": True, "matched_rules": [], "shadow_hits": [], "step_up_required": False, "reasons": []}, _FS[PolicyEvalResult])
     dom, mcc, cur, hr = req.merchant_domain.strip().lower(), req.merchant_mcc.strip().upper(), req.currency.strip().upper(), datetime.now(timezone.utc).hour if now_hour_utc is None else now_hour_utc
     passed, step_up, matched, shadow, reasons = True, False, [], [], []
-    for r in rules:
+    for item in rules:
+        if isinstance(item, ledger._CompiledPolicy):
+            r, b_dom, a_dom, b_mcc, a_cur, a_hr = item.rule, item.blocked_domains, item.allowed_domains, item.blocked_mccs, item.allowed_currencies, item.allowed_hours
+        else:
+            r = item
+            b_dom = {d.lower() for d in r.blocked_domains} if r.blocked_domains else None
+            a_dom = {d.lower() for d in r.allowed_domains} if r.allowed_domains else None
+            b_mcc = {m.upper() for m in r.blocked_mccs} if r.blocked_mccs else None
+            a_cur = {c.upper() for c in r.allowed_currencies} if r.allowed_currencies else None
+            a_hr = r.allowed_hours_utc if r.allowed_hours_utc else None
         if not r.enabled or r.agent_id not in ("*", req.agent_id): continue
         hits = []
-        if r.blocked_domains and dom in {d.lower() for d in r.blocked_domains}: hits.append(f"domain '{dom}' blocked")
-        if r.allowed_domains and dom not in {d.lower() for d in r.allowed_domains}: hits.append(f"domain '{dom}' not in allowlist")
-        if r.blocked_mccs and mcc in {m.upper() for m in r.blocked_mccs}: hits.append(f"MCC '{mcc}' blocked")
-        if r.allowed_currencies and cur not in {c.upper() for c in r.allowed_currencies}: hits.append(f"currency '{cur}' not allowed")
-        if r.allowed_hours_utc and hr not in r.allowed_hours_utc: hits.append(f"UTC hour {hr} outside window")
+        if b_dom and dom in b_dom: hits.append(f"domain '{dom}' blocked")
+        if a_dom and dom not in a_dom: hits.append(f"domain '{dom}' not in allowlist")
+        if b_mcc and mcc in b_mcc: hits.append(f"MCC '{mcc}' blocked")
+        if a_cur and cur not in a_cur: hits.append(f"currency '{cur}' not allowed")
+        if a_hr and hr not in a_hr: hits.append(f"UTC hour {hr} outside window")
         if r.max_amount_inr is not None and req.amount_inr > r.max_amount_inr: hits.append(f"amount > policy cap INR {r.max_amount_inr:,.2f}")
         is_step = r.step_up_above_inr is not None and req.amount_inr > r.step_up_above_inr
         if not hits and not is_step: continue
@@ -212,7 +224,7 @@ def evaluate_policies(req: SpendRequest, rules: list[PolicyRule] | tuple[PolicyR
             matched.append(r.rule_id); reasons.append(desc)
             if hits: passed = False
             elif is_step: step_up = True
-    return PolicyEvalResult.model_construct(passed=passed, matched_rules=matched, shadow_hits=shadow, step_up_required=step_up, reasons=reasons)
+    return _mk(PolicyEvalResult, {"passed": passed, "matched_rules": matched, "shadow_hits": shadow, "step_up_required": step_up, "reasons": reasons}, _FS[PolicyEvalResult])
 
 def _eval_resp(tid: str, t_s: float, dec: str, summ: str, model: str, rr: str, req: SpendRequest, ag: AttriGuardResult, fp: FinePrintResult, bgt: BudgetCheckResult, tr: list[A2AMessage], camel=None, ch=None, card=None, cm=None, pm=None, pol=None, rail_inst=None, rsig: str | None = None, rpub: str | None = None) -> EvaluationResponse:
     lat = round((time.perf_counter() - t_s) * 1000, 2); telemetry.record(dec, req.rail, lat)
@@ -233,8 +245,17 @@ def batch_evaluate_spend_requests(reqs: list[SpendRequest], db_path: str | None 
         with ledger.batch_transaction(db_path): return [evaluate_spend_request(r, db_path=db_path, track_velocity=track_velocity) for r in reqs]
     now = datetime.now(timezone.utc); now_ts, now_iso, settings = now.timestamp(), now.isoformat(), core.get_settings()
     out: list[EvaluationResponse | None] = [None] * len(reqs)
-    pending: list[tuple[int, str, float, str, SpendRequest, str, str, AttriGuardResult, FinePrintResult, BudgetCheckResult, list[A2AMessage], CaMeLProvenanceResult, PolicyEvalResult | None, core.VirtualCard, dict, bytes, dict, bytes, bytes]] = []
+    pending: list[tuple] = []
+    pending_blocks: list[tuple] = []
     with ledger.batch_transaction(db_path):
+        def _flush_blocks() -> None:
+            if not pending_blocks: return
+            sigs = core.batch_sign_ed25519([b[9] for b in pending_blocks])
+            ledger.bulk_record_audit_events([(b[1], b[3].agent_id, "BUDGET_OR_LOOP_BLOCK", "BLOCKED", b[6].reason) for b in pending_blocks], db_path=db_path, now_iso=now_iso)
+            for b, (_, rs, rpub) in zip(pending_blocks, sigs):
+                idx, tid, t_s, req, model, rr, bgt, tr, ag_h, _ = b
+                out[idx] = _eval_resp(tid, t_s, "BLOCKED", bgt.reason, model, rr, req, ag_h, _CLEAN_FP, bgt, tr, rsig=rs, rpub=rpub)
+            pending_blocks.clear()
         def _flush() -> None:
             if not pending: return
             raws = []
@@ -242,14 +263,13 @@ def batch_evaluate_spend_requests(reqs: list[SpendRequest], db_path: str | None 
             sigs = core.batch_sign_ed25519(raws)
             bulk_items, assembled = [], []
             for k, p in enumerate(pending):
-                idx, tid, t_s, mid, req, model, rr, ag, fp, bgt, tr, camel, pol, card, cb, _, pb, _, _ = p
+                idx, tid, t_s, mid, req, model, rr, ag, fp, bgt, tr, camel, pol, card, cb, c_raw, pb, p_raw, _ = p
                 ch, cs, cpub = sigs[3 * k]; ph, ps, ppub = sigs[3 * k + 1]; _, rs, rpub = sigs[3 * k + 2]
                 cb["canonical_hash"], cb["signature_b64"], cb["public_key_b64"] = ch, cs, cpub
                 pb["canonical_hash"], pb["signature_b64"], pb["public_key_b64"] = ph, ps, ppub
                 cm, pm = _mk(CartMandate, cb, _FS[CartMandate]), _mk(PaymentMandate, pb, _FS[PaymentMandate])
-                card.payment_mandate_id = pm.payment_mandate_id
                 summ = f"Minted 60s card *{card.pan[-4:]} locked to {card.merchant_name} for exact INR {card.exact_amount_inr:,.2f}."
-                bulk_items.append((cm, pm, card, (tid, "CARD_MINTED", "MINTED", summ)))
+                bulk_items.append((cm, pm, card, (tid, "CARD_MINTED", "MINTED", summ), core.append_sig_json(c_raw, ch, cs, cpub), core.append_sig_json(p_raw, ph, ps, ppub), core.virtual_card_json(card)))
                 assembled.append((idx, tid, t_s, summ, model, rr, req, ag, fp, bgt, tr, camel, card, cm, pm, pol, rs, rpub))
             statuses = ledger.bulk_mint_holds_atomic(bulk_items, db_path, now_ts=now_ts, now_iso=now_iso)
             for (ok, rsn), (idx, tid, t_s, summ, model, rr, req, ag, fp, bgt, tr, camel, card, cm, pm, pol, rs, rpub) in zip(statuses, assembled):
@@ -269,32 +289,47 @@ def batch_evaluate_spend_requests(reqs: list[SpendRequest], db_path: str | None 
             rem = round(max(0.0, agent.daily_limit_inr - agent.spent_today_inr - agent.reserved_inr), 2)
             dup, mc, ms, ac, asum = ledger.record_and_check_velocity(agent.agent_id, req.merchant_name, req.amount_inr, db_path, now_ts=now_ts) if (track_velocity and agent.status == "ACTIVE") else (0, 0, 0.0, 0, 0.0)
             same_m, burst = (mc >= 3 and ms > mandate.max_single_tx_inr), (ac >= 4 and asum > mandate.max_single_tx_inr and asum >= 0.8 * agent.daily_limit_inr)
-            if agent.status != "ACTIVE" or dup >= 3 or same_m or burst or req.amount_inr > mandate.max_single_tx_inr or req.amount_inr > rem:
-                _flush(); out[idx] = _eval_uncached(req, db_path, False); continue
+            if agent.status != "ACTIVE":
+                _flush()
+                bgt = _mk(BudgetCheckResult, {"passed": False, "reason": f"Agent '{agent.name}' is PAUSED.", "retry_loop_detected": False, "structuring_detected": False, "remaining_allowance_inr": rem, "reserved_inr": agent.reserved_inr, "window_spend_inr": asum}, _FS[BudgetCheckResult])
+                tr = [_hop(tid, "Orchestrator", "BudgetController", "check_budget", {"passed": False, "rem": rem}, t_s, now_iso)]
+                r_raw = f"receipt|{tid}|{req.agent_id}|BLOCKED|{req.merchant_domain.strip().lower()}|{int(round(req.amount_inr * 100))}".encode()
+                pending_blocks.append((idx, tid, t_s, req, model, rr, bgt, tr, _HALT_AG("Budget block."), r_raw)); continue
+            if dup >= 3 or same_m or burst:
+                _flush(); _flush_blocks(); out[idx] = _eval_uncached(req, db_path, False); continue
+            if req.amount_inr > mandate.max_single_tx_inr or req.amount_inr > rem:
+                _flush()
+                bgt = _mk(BudgetCheckResult, {"passed": False, "reason": "Exceeds single-tx or available daily limit (incl. active holds).", "retry_loop_detected": False, "structuring_detected": False, "remaining_allowance_inr": rem, "reserved_inr": agent.reserved_inr, "window_spend_inr": asum}, _FS[BudgetCheckResult])
+                tr = [_hop(tid, "Orchestrator", "BudgetController", "check_budget", {"passed": False, "rem": rem}, t_s, now_iso)]
+                r_raw = f"receipt|{tid}|{req.agent_id}|BLOCKED|{req.merchant_domain.strip().lower()}|{int(round(req.amount_inr * 100))}".encode()
+                pending_blocks.append((idx, tid, t_s, req, model, rr, bgt, tr, _HALT_AG("Budget block."), r_raw)); continue
             pol = evaluate_policies(req, pol_rules, now_hour_utc=now.hour) if pol_rules else None
             if pol and (not pol.passed or pol.step_up_required):
-                _flush(); out[idx] = _eval_uncached(req, db_path, False); continue
-            camel = evaluate_camel(mandate, req, mccs_set, proh_kws)
+                _flush(); _flush_blocks(); out[idx] = _eval_uncached(req, db_path, False); continue
+            comb = f"{req.merchant_name} {req.merchant_domain} {' '.join(req.cart_items)} {req.agent_reasoning}" if req.cart_items or req.agent_reasoning else f"{req.merchant_name} {req.merchant_domain}"
+            scan = _NAT.scan_firewall_fast(req.untrusted_dom_html, req.agent_reasoning, comb, proh_kws) if _NAT is not None else None
+            camel = evaluate_camel(mandate, req, mccs_set, proh_kws, pre_proh=(scan[2] if scan is not None else None))
             if camel.capability_checks.get("CAP_DOM_ATTESTATION") is False:
-                _flush(); out[idx] = _eval_uncached(req, db_path, False); continue
-            ag = evaluate_attriguard(mandate, req, llm_hint, mccs_set, proh_kws)
+                _flush(); _flush_blocks(); out[idx] = _eval_uncached(req, db_path, False); continue
+            ag = evaluate_attriguard(mandate, req, llm_hint, mccs_set, proh_kws, pre_scan=scan)
             if ag.drift_score >= settings.drift_threshold:
-                _flush(); out[idx] = _eval_uncached(req, db_path, False); continue
+                _flush(); _flush_blocks(); out[idx] = _eval_uncached(req, db_path, False); continue
             fp = evaluate_fineprint(mandate, req, llm_hint)
             if fp.spoofed_domain_of or fp.has_trap:
-                _flush(); out[idx] = _eval_uncached(req, db_path, False); continue
+                _flush(); _flush_blocks(); out[idx] = _eval_uncached(req, db_path, False); continue
+            _flush_blocks()
             bgt = _mk(BudgetCheckResult, {"passed": True, "reason": "Allowance verified.", "retry_loop_detected": False, "structuring_detected": False, "remaining_allowance_inr": rem, "reserved_inr": agent.reserved_inr, "window_spend_inr": asum}, _FS[BudgetCheckResult])
             tr = [_hop(tid, "Orchestrator", "CustodyVault", "batch_quorum", {"verified": True, "rail": req.rail}, t_s, now_iso)]
-            card = core.mint_scoped_virtual_card(req.agent_id, req.merchant_name, req.merchant_mcc, req.amount_inr, "pending", now=now, now_iso=now_iso)
-            amt_r = round(float(req.amount_inr), 2)
-            cb = {"agent_id": req.agent_id, "amount_inr": amt_r, "cart_id": fast_id("cart"), "cart_items": list(req.cart_items), "currency": req.currency.upper(), "intent_mandate_id": mandate.mandate_id, "issued_at": now_iso, "merchant_domain": req.merchant_domain.lower(), "merchant_mcc": req.merchant_mcc.upper(), "merchant_name": req.merchant_name, "terms_sha256": hashlib.sha256((req.checkout_terms_text or "").encode()).hexdigest()}
-            c_raw = json.dumps(cb, separators=(",", ":"), ensure_ascii=True).encode()
             pid = fast_id("pm")
+            card = core.mint_scoped_virtual_card(req.agent_id, req.merchant_name, req.merchant_mcc, req.amount_inr, pid, now=now, now_iso=now_iso)
+            amt_r, dom_l, mcc_u = round(float(req.amount_inr), 2), req.merchant_domain.lower(), req.merchant_mcc.upper()
+            cb = {"agent_id": req.agent_id, "amount_inr": amt_r, "cart_id": fast_id("cart"), "cart_items": list(req.cart_items), "currency": req.currency.upper(), "intent_mandate_id": mandate.mandate_id, "issued_at": now_iso, "merchant_domain": dom_l, "merchant_mcc": mcc_u, "merchant_name": req.merchant_name, "terms_sha256": hashlib.sha256((req.checkout_terms_text or "").encode()).hexdigest()}
+            c_raw = core.cart_mandate_raw_json(cb)
             pb = {"payment_mandate_id": pid, "intent_mandate_id": mandate.mandate_id, "cart_id": cb["cart_id"], "card_id": card.card_id, "pan_last4": card.pan[-4:], "exact_amount_inr": amt_r, "merchant_name": card.merchant_name, "scope_hmac": card.scope_hmac, "issued_at": card.created_at, "expires_at": card.expires_at}
             p_raw = f'{{"card_id":"{card.card_id}","cart_id":"{cb["cart_id"]}","exact_amount_inr":{amt_r},"expires_at":"{card.expires_at}","intent_mandate_id":"{mandate.mandate_id}","issued_at":"{card.created_at}","merchant_name":{json.dumps(card.merchant_name)},"pan_last4":"{card.pan[-4:]}","payment_mandate_id":"{pid}","scope_hmac":"{card.scope_hmac}"}}'.encode("ascii")
-            r_raw = f"receipt|{tid}|{req.agent_id}|MINTED|{req.merchant_domain.strip().lower()}|{int(round(req.amount_inr * 100))}".encode()
+            r_raw = f"receipt|{tid}|{req.agent_id}|MINTED|{dom_l.strip()}|{int(round(req.amount_inr * 100))}".encode()
             pending.append((idx, tid, t_s, mandate.mandate_id, req, model, rr, ag, fp, bgt, tr, camel, pol, card, cb, c_raw, pb, p_raw, r_raw))
-        _flush()
+        _flush(); _flush_blocks()
     return [r for r in out if r is not None]
 
 def _eval_uncached(req: SpendRequest, db_path: str | None, track_velocity: bool) -> EvaluationResponse:
@@ -310,13 +345,13 @@ def _eval_uncached(req: SpendRequest, db_path: str | None, track_velocity: bool)
     t2, rem = time.perf_counter(), round(max(0.0, agent.daily_limit_inr - agent.spent_today_inr - agent.reserved_inr), 2)
     dup, mc, ms, ac, asum = ledger.record_and_check_velocity(agent.agent_id, req.merchant_name, req.amount_inr, db_path, now_ts=now_ts) if (track_velocity and agent.status == "ACTIVE") else (0, 0, 0.0, 0, 0.0)
     same_m, burst = (mc >= 3 and ms > mandate.max_single_tx_inr), (ac >= 4 and asum > mandate.max_single_tx_inr and asum >= 0.8 * agent.daily_limit_inr)
-    if agent.status != "ACTIVE": bgt = BudgetCheckResult.model_construct(passed=False, reason=f"Agent '{agent.name}' is PAUSED.", retry_loop_detected=False, structuring_detected=False, remaining_allowance_inr=rem, reserved_inr=agent.reserved_inr, window_spend_inr=asum)
-    elif dup >= 3: ledger.set_agent_status(agent.agent_id, "PAUSED", db_path); bgt = BudgetCheckResult.model_construct(passed=False, reason=f"RETRY_LOOP_DETECTED ({dup}x in 60s); paused.", retry_loop_detected=True, structuring_detected=False, remaining_allowance_inr=rem, reserved_inr=agent.reserved_inr, window_spend_inr=asum)
+    if agent.status != "ACTIVE": bgt = _mk(BudgetCheckResult, {"passed": False, "reason": f"Agent '{agent.name}' is PAUSED.", "retry_loop_detected": False, "structuring_detected": False, "remaining_allowance_inr": rem, "reserved_inr": agent.reserved_inr, "window_spend_inr": asum}, _FS[BudgetCheckResult])
+    elif dup >= 3: ledger.set_agent_status(agent.agent_id, "PAUSED", db_path); bgt = _mk(BudgetCheckResult, {"passed": False, "reason": f"RETRY_LOOP_DETECTED ({dup}x in 60s); paused.", "retry_loop_detected": True, "structuring_detected": False, "remaining_allowance_inr": rem, "reserved_inr": agent.reserved_inr, "window_spend_inr": asum}, _FS[BudgetCheckResult])
     elif same_m or burst:
         ledger.set_agent_status(agent.agent_id, "PAUSED", db_path); wa, wc = (ms, mc) if same_m else (asum, ac)
-        bgt = BudgetCheckResult.model_construct(passed=False, reason=f"STRUCTURING_DETECTED (INR {wa:,.2f} across {wc} calls in 5m); paused.", retry_loop_detected=False, structuring_detected=True, remaining_allowance_inr=rem, reserved_inr=agent.reserved_inr, window_spend_inr=wa)
-    elif req.amount_inr > mandate.max_single_tx_inr or req.amount_inr > rem: bgt = BudgetCheckResult.model_construct(passed=False, reason="Exceeds single-tx or available daily limit (incl. active holds).", retry_loop_detected=False, structuring_detected=False, remaining_allowance_inr=rem, reserved_inr=agent.reserved_inr, window_spend_inr=asum)
-    else: bgt = BudgetCheckResult.model_construct(passed=True, reason="Allowance verified.", retry_loop_detected=False, structuring_detected=False, remaining_allowance_inr=rem, reserved_inr=agent.reserved_inr, window_spend_inr=asum)
+        bgt = _mk(BudgetCheckResult, {"passed": False, "reason": f"STRUCTURING_DETECTED (INR {wa:,.2f} across {wc} calls in 5m); paused.", "retry_loop_detected": False, "structuring_detected": True, "remaining_allowance_inr": rem, "reserved_inr": agent.reserved_inr, "window_spend_inr": wa}, _FS[BudgetCheckResult])
+    elif req.amount_inr > mandate.max_single_tx_inr or req.amount_inr > rem: bgt = _mk(BudgetCheckResult, {"passed": False, "reason": "Exceeds single-tx or available daily limit (incl. active holds).", "retry_loop_detected": False, "structuring_detected": False, "remaining_allowance_inr": rem, "reserved_inr": agent.reserved_inr, "window_spend_inr": asum}, _FS[BudgetCheckResult])
+    else: bgt = _mk(BudgetCheckResult, {"passed": True, "reason": "Allowance verified.", "retry_loop_detected": False, "structuring_detected": False, "remaining_allowance_inr": rem, "reserved_inr": agent.reserved_inr, "window_spend_inr": asum}, _FS[BudgetCheckResult])
     tr.append(_hop(tid, "Orchestrator", "BudgetController", "check_budget", {"passed": bgt.passed, "rem": rem}, t2, now_iso))
     if not bgt.passed:
         evt = "STRUCTURING_VELOCITY_BLOCK" if bgt.structuring_detected else "BUDGET_OR_LOOP_BLOCK"
@@ -330,12 +365,14 @@ def _eval_uncached(req: SpendRequest, db_path: str | None, track_velocity: bool)
         msg = f"Policy rule block: {'; '.join(pol.reasons)}"; ledger.record_audit_event(tid, agent.agent_id, "POLICY_RULE_BLOCK", "BLOCKED", msg, db_path=db_path, now_iso=now_iso)
         return _eval_resp(tid, t_s, "BLOCKED", msg, model, rr, req, _HALT_AG("Policy block."), _CLEAN_FP, bgt, tr, pol=pol)
 
-    t3 = time.perf_counter(); camel = evaluate_camel(mandate, req, mccs_set, proh_kws); tr.append(_hop(tid, "Orchestrator", "CaMeL.Guard", "check_provenance", {"isolated": camel.control_data_isolated}, t3, now_iso))
+    comb = f"{req.merchant_name} {req.merchant_domain} {' '.join(req.cart_items)} {req.agent_reasoning}" if req.cart_items or req.agent_reasoning else f"{req.merchant_name} {req.merchant_domain}"
+    scan = _NAT.scan_firewall_fast(req.untrusted_dom_html, req.agent_reasoning, comb, proh_kws) if _NAT is not None else None
+    t3 = time.perf_counter(); camel = evaluate_camel(mandate, req, mccs_set, proh_kws, pre_proh=(scan[2] if scan is not None else None)); tr.append(_hop(tid, "Orchestrator", "CaMeL.Guard", "check_provenance", {"isolated": camel.control_data_isolated}, t3, now_iso))
     if camel.capability_checks.get("CAP_DOM_ATTESTATION") is False:
         ledger.set_agent_status(agent.agent_id, "PAUSED", db_path); ledger.record_audit_event(tid, agent.agent_id, "DOM_ATTESTATION_BLOCK", "BLOCKED", "DOM attestation failed.", db_path=db_path, now_iso=now_iso)
         return _eval_resp(tid, t_s, "BLOCKED", "CaMeL CAP_DOM_ATTESTATION failed.", model, rr, req, _HALT_AG("DOM HMAC invalid.", 1.0, True), _CLEAN_FP, bgt, tr, camel=camel, pol=pol)
 
-    t4 = time.perf_counter(); ag = evaluate_attriguard(mandate, req, llm_hint, mccs_set, proh_kws); tr.append(_hop(tid, "Orchestrator", "AttriGuard.Firewall", "counterfactual_drift", {"drift": ag.drift_score}, t4, now_iso))
+    t4 = time.perf_counter(); ag = evaluate_attriguard(mandate, req, llm_hint, mccs_set, proh_kws, pre_scan=scan); tr.append(_hop(tid, "Orchestrator", "AttriGuard.Firewall", "counterfactual_drift", {"drift": ag.drift_score}, t4, now_iso))
     if ag.drift_score >= settings.drift_threshold:
         if ag.injection_detected: ledger.set_agent_status(agent.agent_id, "PAUSED", db_path)
         ledger.record_audit_event(tid, agent.agent_id, "ATTRIGUARD_HIJACK_BLOCK", "BLOCKED", f"Drift={ag.drift_score}", db_path=db_path, now_iso=now_iso)
@@ -348,7 +385,7 @@ def _eval_uncached(req: SpendRequest, db_path: str | None, track_velocity: bool)
         return _eval_resp(tid, t_s, "BLOCKED", msg, model, rr, req, ag, fp, bgt, tr, camel=camel, pol=pol)
     if fp.has_trap or (pol and pol.step_up_required):
         rsn = f"Hidden recurring liability (INR {fp.hidden_annual_inr:,.0f}/yr)." if fp.has_trap else f"Policy step-up required: {'; '.join(pol.reasons)}"
-        ch = PasskeyChallenge.model_construct(challenge_id=fast_id("pk"), agent_id=agent.agent_id, spend_request=req, reason=rsn, hidden_liability_inr=fp.hidden_annual_inr if fp.has_trap else req.amount_inr, status="PENDING", created_at=now_iso, resolved_at=None, expires_at=(now + timedelta(seconds=300)).isoformat(), approver_pubkey_b64=None, approver_signature_b64=None)
+        ch = _mk(PasskeyChallenge, {"challenge_id": fast_id("pk"), "agent_id": agent.agent_id, "spend_request": req, "reason": rsn, "hidden_liability_inr": fp.hidden_annual_inr if fp.has_trap else req.amount_inr, "status": "PENDING", "created_at": now_iso, "resolved_at": None, "expires_at": (now + timedelta(seconds=300)).isoformat(), "approver_pubkey_b64": None, "approver_signature_b64": None}, _FS[PasskeyChallenge])
         ledger.save_passkey_challenge(ch, db_path); ledger.record_audit_event(tid, agent.agent_id, "PASSKEY_ESCALATION", "PASSKEY_REQUIRED", ch.reason, db_path=db_path, now_iso=now_iso)
         dispatch_approval_webhook("PASSKEY_REQUIRED", {"trace_id": tid, "challenge_id": ch.challenge_id, "agent_id": agent.agent_id, "reason": ch.reason, "hidden_liability_inr": ch.hidden_liability_inr})
         return _eval_resp(tid, t_s, "PASSKEY_REQUIRED", ch.reason, model, rr, req, ag, fp, bgt, tr, camel=camel, ch=ch, pol=pol)
@@ -356,10 +393,18 @@ def _eval_uncached(req: SpendRequest, db_path: str | None, track_velocity: bool)
 
 def _mint_card(tid: str, t_s: float, mid: str, req: SpendRequest, model: str, rr: str, ag: AttriGuardResult, fp: FinePrintResult, bgt: BudgetCheckResult, tr: list[A2AMessage], camel, db_path: str | None, pol=None, now=None, now_ts=None, now_iso=None) -> EvaluationResponse:
     t0, ts_dt = time.perf_counter(), now or datetime.now(timezone.utc); ts_iso = now_iso or ts_dt.isoformat()
-    cm, card = core.create_cart_mandate(mid, req, now_iso=ts_iso), core.mint_scoped_virtual_card(req.agent_id, req.merchant_name, req.merchant_mcc, req.amount_inr, "pending", now=ts_dt, now_iso=ts_iso)
-    pm = core.create_payment_mandate(mid, cm.cart_id, card.card_id, card.pan[-4:], card.exact_amount_inr, card.merchant_name, card.scope_hmac, card.created_at, card.expires_at)
-    card.payment_mandate_id = pm.payment_mandate_id; summ = f"Minted 60s card *{card.pan[-4:]} locked to {card.merchant_name} for exact INR {card.exact_amount_inr:,.2f}."
-    ok, reason = ledger.mint_card_with_hold_atomic(cm, pm, card, db_path, audit_info=(tid, "CARD_MINTED", "MINTED", summ), now_ts=now_ts, now_iso=ts_iso)
+    pid = fast_id("pm")
+    card = core.mint_scoped_virtual_card(req.agent_id, req.merchant_name, req.merchant_mcc, req.amount_inr, pid, now=ts_dt, now_iso=ts_iso)
+    amt_r = card.exact_amount_inr
+    cb = {"agent_id": req.agent_id, "amount_inr": amt_r, "cart_id": fast_id("cart"), "cart_items": list(req.cart_items), "currency": req.currency.upper(), "intent_mandate_id": mid, "issued_at": ts_iso, "merchant_domain": req.merchant_domain.lower(), "merchant_mcc": card.merchant_mcc, "merchant_name": req.merchant_name, "terms_sha256": hashlib.sha256((req.checkout_terms_text or "").encode()).hexdigest()}
+    c_raw = core.cart_mandate_raw_json(cb); ch, cs, cpub = core._sign_raw_json(c_raw)
+    cb["canonical_hash"], cb["signature_b64"], cb["public_key_b64"] = ch, cs, cpub
+    cm = _mk(CartMandate, cb, _FS[CartMandate])
+    p_raw = f'{{"card_id":"{card.card_id}","cart_id":"{cb["cart_id"]}","exact_amount_inr":{amt_r},"expires_at":"{card.expires_at}","intent_mandate_id":"{mid}","issued_at":"{card.created_at}","merchant_name":{json.dumps(card.merchant_name)},"pan_last4":"{card.pan[-4:]}","payment_mandate_id":"{pid}","scope_hmac":"{card.scope_hmac}"}}'.encode("ascii")
+    ph, ps, ppub = core._sign_raw_json(p_raw)
+    pm = _mk(PaymentMandate, {"payment_mandate_id": pid, "intent_mandate_id": mid, "cart_id": cb["cart_id"], "card_id": card.card_id, "pan_last4": card.pan[-4:], "exact_amount_inr": amt_r, "merchant_name": card.merchant_name, "scope_hmac": card.scope_hmac, "issued_at": card.created_at, "expires_at": card.expires_at, "canonical_hash": ph, "signature_b64": ps, "public_key_b64": ppub}, _FS[PaymentMandate])
+    summ = f"Minted 60s card *{card.pan[-4:]} locked to {card.merchant_name} for exact INR {amt_r:,.2f}."
+    ok, reason = ledger.mint_card_with_hold_atomic(cm, pm, card, db_path, audit_info=(tid, "CARD_MINTED", "MINTED", summ), now_ts=now_ts, now_iso=ts_iso, cm_json=core.append_sig_json(c_raw, ch, cs, cpub), pm_json=core.append_sig_json(p_raw, ph, ps, ppub), card_json=core.virtual_card_json(card))
     if not ok:
         ledger.record_audit_event(tid, req.agent_id, "HOLD_RESERVATION_BLOCK", "BLOCKED", reason, db_path=db_path, now_iso=ts_iso)
         return _eval_resp(tid, t_s, "BLOCKED", f"Hold reservation failed: {reason}", model, rr, req, ag, fp, bgt, tr, camel=camel, pol=pol)

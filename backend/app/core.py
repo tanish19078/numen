@@ -159,15 +159,18 @@ class BenchmarkSummary(BaseModel):
     spoofed_domains_total: int; retry_loops_blocked: int; retry_loops_total: int; legit_false_positives: int; legit_total: int
     post_settlement_bleed_inr: float; p50_latency_ms: float; p95_latency_ms: float
 
-def _mk(cls: type, d: dict[str, Any], fs: frozenset[str]):
+def _mk(cls: type, d: dict[str, Any], fs: set[str]):
     m = cls.__new__(cls)
     object.__setattr__(m, "__dict__", d)
-    object.__setattr__(m, "__pydantic_fields_set__", set(fs))
+    object.__setattr__(m, "__pydantic_fields_set__", fs)
     object.__setattr__(m, "__pydantic_extra__", None)
     object.__setattr__(m, "__pydantic_private__", None)
     return m
 
-_FS = {cls: frozenset(cls.model_fields) for cls in (MasterVault, AgentAccount, CartMandate, PaymentMandate, AttriGuardResult, FinePrintResult, BudgetCheckResult, CaMeLProvenanceResult, PolicyEvalResult, VirtualCard, PasskeyChallenge, A2AMessage, RailInstrument, EvaluationResponse, MerchantChargeResponse, VoidCardResponse, RefundResponse, AuditEvent, BenchmarkSummary)}
+_FS = {cls: set(cls.model_fields) for cls in (MasterVault, AgentAccount, IntentMandate, CartMandate, PaymentMandate, SpendRequest, AttriGuardResult, FinePrintResult, BudgetCheckResult, CaMeLProvenanceResult, PolicyEvalResult, VirtualCard, PasskeyChallenge, A2AMessage, RailInstrument, EvaluationResponse, MerchantChargeResponse, HoldRecord, VoidCardResponse, RefundResponse, AuditEvent, BenchmarkSummary)}
+
+@lru_cache(maxsize=16)
+def _hmac_key(secret: str) -> bytes: return secret.encode()
 _CRYPTO_WORKERS = min(16, os.cpu_count() or 4)
 _CRYPTO_POOL = ThreadPoolExecutor(max_workers=_CRYPTO_WORKERS)
 
@@ -290,9 +293,20 @@ def create_intent_mandate(agent_id: str, nl: str, max_daily: float, max_single: 
     now = datetime.now(timezone.utc)
     base = {"mandate_id": mandate_id or fast_id("mandate"), "agent_id": agent_id, "issuer": issuer, "natural_language_intent": nl, "max_daily_inr": round(float(max_daily), 2), "max_single_tx_inr": round(float(max_single), 2), "allowed_mccs": [m.upper() for m in mccs], "prohibited_keywords": [k.lower() for k in (proh or ["gift", "voucher", "crypto", "casino", "wire"])], "allow_recurring": bool(allow_recurring), "issued_at": now.isoformat(), "expires_at": (now + timedelta(days=ttl_days)).isoformat()}
     h, sig, pub = sign_mandate(base); return IntentMandate(**base, canonical_hash=h, signature_b64=sig, public_key_b64=pub)
+def cart_mandate_raw_json(cb: dict[str, Any]) -> bytes:
+    items = json.dumps(cb["cart_items"], separators=(",", ":"), ensure_ascii=True) if cb["cart_items"] else "[]"
+    return f'{{"agent_id":"{cb["agent_id"]}","amount_inr":{cb["amount_inr"]},"cart_id":"{cb["cart_id"]}","cart_items":{items},"currency":"{cb["currency"]}","intent_mandate_id":"{cb["intent_mandate_id"]}","issued_at":"{cb["issued_at"]}","merchant_domain":{json.dumps(cb["merchant_domain"], ensure_ascii=True)},"merchant_mcc":"{cb["merchant_mcc"]}","merchant_name":{json.dumps(cb["merchant_name"], ensure_ascii=True)},"terms_sha256":"{cb["terms_sha256"]}"}}'.encode("ascii")
+
+def append_sig_json(raw: bytes, h: str, sig: str, pub: str) -> str:
+    return f'{raw[:-1].decode("ascii")},"canonical_hash":"{h}","signature_b64":"{sig}","public_key_b64":"{pub}"}}'
+
+def virtual_card_json(card: VirtualCard) -> str:
+    st = f'"{card.settled_at}"' if card.settled_at is not None else "null"
+    return f'{{"card_id":"{card.card_id}","agent_id":"{card.agent_id}","pan":"{card.pan}","pan_masked":{json.dumps(card.pan_masked, ensure_ascii=False)},"cvv":"{card.cvv}","exp_month":"{card.exp_month}","exp_year":"{card.exp_year}","merchant_name":{json.dumps(card.merchant_name, ensure_ascii=False)},"merchant_mcc":"{card.merchant_mcc}","exact_amount_inr":{card.exact_amount_inr},"status":"{card.status}","scope_hmac":"{card.scope_hmac}","payment_mandate_id":"{card.payment_mandate_id}","created_at":"{card.created_at}","expires_at":"{card.expires_at}","settled_at":{st}}}'
+
 def create_cart_mandate(mid: str, req: SpendRequest, now_iso: str | None = None) -> CartMandate:
     base = {"agent_id": req.agent_id, "amount_inr": round(float(req.amount_inr), 2), "cart_id": fast_id("cart"), "cart_items": list(req.cart_items), "currency": req.currency.upper(), "intent_mandate_id": mid, "issued_at": now_iso or datetime.now(timezone.utc).isoformat(), "merchant_domain": req.merchant_domain.lower(), "merchant_mcc": req.merchant_mcc.upper(), "merchant_name": req.merchant_name, "terms_sha256": hashlib.sha256((req.checkout_terms_text or "").encode()).hexdigest()}
-    h, sig, pub = _sign_raw_json(json.dumps(base, separators=(",", ":"), ensure_ascii=True).encode())
+    h, sig, pub = _sign_raw_json(cart_mandate_raw_json(base))
     base["canonical_hash"] = h; base["signature_b64"] = sig; base["public_key_b64"] = pub
     return _mk(CartMandate, base, _FS[CartMandate])
 def create_payment_mandate(mid: str, cart_id: str, card_id: str, last4: str, amt: float, merch: str, sh: str, issued_at: str, expires_at: str) -> PaymentMandate:
@@ -307,6 +321,7 @@ _RC = (0x0000000000000001,0x0000000000008082,0x800000000000808A,0x80000000800080
 _ROT = ((0,36,3,41,18),(1,44,10,45,2),(62,6,43,15,61),(28,55,25,21,56),(27,20,39,8,14))
 
 def keccak256(data: bytes) -> bytes:
+    if _NAT is not None: return _NAT.keccak256_c(data)
     rl = lambda x, n: ((x << n) | (x >> (64 - n))) & _M64 if n else x
     p = bytearray(data) + b"\x01"
     while len(p) % 136 != 135: p.append(0)
@@ -383,14 +398,17 @@ def compute_luhn_pan(prefix: str = "453289") -> str:
     if _NAT is not None: return _NAT.luhn_complete(p)
     return p + str((10 - (sum(_LUHN_DBL[ord(v) - 48] if i % 2 == 0 else (ord(v) - 48) for i, v in enumerate(reversed(p))) % 10)) % 10)
 def compute_scope_hmac(cid: str, merch: str, mcc: str, amt: float, exp: str, secret: str | None = None) -> str:
-    return hmac.new((secret or get_settings().hmac_secret).encode(), f"{cid}|{merch.strip().lower()}|{mcc.strip().upper()}|{int(round(amt * 100))}|{exp}".encode(), hashlib.sha256).hexdigest()
+    return hmac.new(_hmac_key(secret or get_settings().hmac_secret), f"{cid}|{merch.strip().lower()}|{mcc.strip().upper()}|{int(round(amt * 100))}|{exp}".encode(), hashlib.sha256).hexdigest()
 
 def mint_scoped_virtual_card(agent_id: str, merch: str, mcc: str, amt: float, pm_id: str, ttl_seconds: int | None = None, now: datetime | None = None, now_iso: str | None = None) -> VirtualCard:
     s, ts = get_settings(), now or datetime.now(timezone.utc)
     exp = ts + timedelta(seconds=s.card_ttl_seconds if ttl_seconds is None else ttl_seconds)
-    cid, pan, exp_iso = fast_id("vc"), compute_luhn_pan(), exp.isoformat()
+    cid, exp_iso = fast_id("vc"), exp.isoformat()
+    if _NAT is not None: pan, pan_masked, cvv = _NAT.mint_pan_cvv_c("453289", fast_bytes(7))
+    else:
+        pan = compute_luhn_pan(); pan_masked = f"{pan[:4]} •••• •••• {pan[-4:]}"; cvv = str((int.from_bytes(fast_bytes(2), "big") % 900) + 100)
     sh = compute_scope_hmac(cid, merch, mcc, amt, exp_iso, s.hmac_secret)
-    return _mk(VirtualCard, {"card_id": cid, "agent_id": agent_id, "pan": pan, "pan_masked": f"{pan[:4]} •••• •••• {pan[-4:]}", "cvv": str((int.from_bytes(fast_bytes(2), "big") % 900) + 100), "exp_month": f"{exp.month:02d}", "exp_year": str(exp.year + 2)[-2:], "merchant_name": merch, "merchant_mcc": mcc.upper(), "exact_amount_inr": round(float(amt), 2), "status": "ACTIVE", "scope_hmac": sh, "payment_mandate_id": pm_id, "created_at": now_iso or ts.isoformat(), "expires_at": exp_iso, "settled_at": None}, _FS[VirtualCard])
+    return _mk(VirtualCard, {"card_id": cid, "agent_id": agent_id, "pan": pan, "pan_masked": pan_masked, "cvv": cvv, "exp_month": f"{exp.month:02d}", "exp_year": str(exp.year + 2)[-2:], "merchant_name": merch, "merchant_mcc": mcc.upper(), "exact_amount_inr": round(float(amt), 2), "status": "ACTIVE", "scope_hmac": sh, "payment_mandate_id": pm_id, "created_at": now_iso or ts.isoformat(), "expires_at": exp_iso, "settled_at": None}, _FS[VirtualCard])
 
 def build_rail_instrument(rail: PaymentRail, card: VirtualCard, dom: str) -> RailInstrument:
     if rail == "X402_USDC": payload = sign_x402_eip3009(card.card_id, dom.lower(), card.exact_amount_inr, card.expires_at, get_settings().evm_private_key_hex)

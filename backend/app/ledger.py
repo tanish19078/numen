@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import hashlib, json, secrets, sqlite3, threading, time
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
 from .core import (
-    AgentAccount, AuditEvent, CartMandate, HoldRecord, IntentMandate, MasterVault, PasskeyChallenge, PaymentMandate,
-    PolicyRule, VirtualCard, create_intent_mandate, export_active_key_record, fast_id, get_default_signer,
-    get_settings, load_signing_keys_into_registry, sign_mandate, verify_mandate,
+    _FS, _mk, AgentAccount, AuditEvent, CartMandate, HoldRecord, IntentMandate, MasterVault, PasskeyChallenge,
+    PaymentMandate, PolicyRule, VirtualCard, create_intent_mandate, export_active_key_record, fast_id,
+    get_default_signer, get_settings, load_signing_keys_into_registry, sign_mandate, verify_mandate,
 )
 
 DEFAULT_VAULT_ID, DEFAULT_VAULT_NAME, DEFAULT_VAULT_BALANCE, _GENESIS_HASH = "vault_acme_01", "Acme AI Labs — Operating Vault", 1840000.0, "0" * 64
@@ -34,7 +34,30 @@ CREATE TABLE IF NOT EXISTS policy_rules (rule_id TEXT PRIMARY KEY, agent_id TEXT
 CREATE TABLE IF NOT EXISTS refunds (refund_id TEXT PRIMARY KEY, card_id TEXT NOT NULL, agent_id TEXT NOT NULL, amount_paise INTEGER NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS signing_keys (key_id TEXT PRIMARY KEY, enc_seed_b64 TEXT NOT NULL, public_key_b64 TEXT NOT NULL, active INTEGER NOT NULL, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_holds_status ON card_holds(status, agent_id, expires_at);
+CREATE INDEX IF NOT EXISTS idx_tx_card ON transactions(card_id);
+CREATE INDEX IF NOT EXISTS idx_refunds_card ON refunds(card_id);
 """
+
+_IDEM_CACHE_MAX = 4096
+
+class _VelocityState:
+    __slots__ = ("q300", "q60", "total_count", "total_paise", "merch_count", "merch_paise", "dup60")
+    def __init__(self) -> None:
+        self.q300: deque[tuple[float, str, int]] = deque()
+        self.q60: deque[tuple[float, str, int]] = deque()
+        self.total_count = 0; self.total_paise = 0
+        self.merch_count: dict[str, int] = {}; self.merch_paise: dict[str, int] = {}
+        self.dup60: dict[tuple[str, int], int] = {}
+
+class _CompiledPolicy:
+    __slots__ = ("rule", "blocked_domains", "allowed_domains", "blocked_mccs", "allowed_currencies", "allowed_hours")
+    def __init__(self, r: PolicyRule) -> None:
+        self.rule = r
+        self.blocked_domains = frozenset(d.lower() for d in r.blocked_domains) if r.blocked_domains else None
+        self.allowed_domains = frozenset(d.lower() for d in r.allowed_domains) if r.allowed_domains else None
+        self.blocked_mccs = frozenset(m.upper() for m in r.blocked_mccs) if r.blocked_mccs else None
+        self.allowed_currencies = frozenset(c.upper() for c in r.allowed_currencies) if r.allowed_currencies else None
+        self.allowed_hours = frozenset(r.allowed_hours_utc) if r.allowed_hours_utc else None
 
 class _AgentMem:
     __slots__ = ("account", "mandate", "mandate_exp_ts", "mandate_verified", "allowed_mccs_set", "prohibited_tuple", "reserved_paise")
@@ -48,10 +71,12 @@ class _AgentMem:
         else: self.mandate_exp_ts, self.mandate_verified, self.allowed_mccs_set, self.prohibited_tuple = 0.0, False, frozenset(), ()
 
 class _MemState:
-    __slots__ = ("vault_balance_paise", "vault_reserved_paise", "agents", "last_audit_hash", "next_expiry_ts", "policy_rules", "idempotency", "velocity")
-    def __init__(self, vb: int, vr: int, ag: dict[str, _AgentMem], lh: str, ne: float, pol: list[PolicyRule], idem: dict[tuple[str, str], str]) -> None:
-        self.vault_balance_paise, self.vault_reserved_paise, self.agents, self.last_audit_hash, self.next_expiry_ts, self.policy_rules, self.idempotency = vb, vr, ag, lh, ne, pol, idem
-        self.velocity: dict[str, deque[tuple[float, str, float]]] = {}
+    __slots__ = ("vault_balance_paise", "vault_reserved_paise", "agents", "last_audit_hash", "next_expiry_ts", "policy_rules", "compiled_policies", "idempotency", "velocity")
+    def __init__(self, vb: int, vr: int, ag: dict[str, _AgentMem], lh: str, ne: float, pol: list[PolicyRule]) -> None:
+        self.vault_balance_paise, self.vault_reserved_paise, self.agents, self.last_audit_hash, self.next_expiry_ts, self.policy_rules = vb, vr, ag, lh, ne, pol
+        self.compiled_policies: tuple[_CompiledPolicy, ...] = tuple(_CompiledPolicy(r) for r in pol)
+        self.idempotency: OrderedDict[tuple[str, str], tuple[object, str]] = OrderedDict()
+        self.velocity: dict[str, _VelocityState] = {}
 
 class _DBSlot:
     __slots__ = ("path", "conn", "lock", "mem", "in_batch")
@@ -126,8 +151,7 @@ def _ensure_mem(slot: _DBSlot) -> _MemState:
         agents[r["agent_id"]] = _AgentMem(acc, IntentMandate.model_validate_json(r["m_json"]) if r["m_json"] else None, rp)
     lh = c.execute("SELECT event_hash FROM audit_events ORDER BY seq_id DESC LIMIT 1").fetchone()
     pol = [PolicyRule.model_validate_json(r["payload_json"]) for r in c.execute("SELECT payload_json FROM policy_rules ORDER BY created_at ASC").fetchall()]
-    idem = {(r["agent_id"], r["idempotency_key"]): (None, r["response_json"]) for r in c.execute("SELECT agent_id, idempotency_key, response_json FROM idempotency_keys").fetchall()}
-    slot.mem = _MemState(v_bal, sum(rmap.values()), agents, lh["event_hash"] if lh else _GENESIS_HASH, min(exps) if exps else float("inf"), pol, idem)
+    slot.mem = _MemState(v_bal, sum(rmap.values()), agents, lh["event_hash"] if lh else _GENESIS_HASH, min(exps) if exps else float("inf"), pol)
     return slot.mem
 
 @contextmanager
@@ -226,7 +250,7 @@ def get_agent_mandate_fast(aid: str, db_path: str | None = None, now_ts: float |
     with slot.lock:
         _reap_expired_holds(slot, now_ts=now_ts); m = _ensure_mem(slot); am = m.agents.get(aid)
         if not am: return None, None, 0.0, False, frozenset(), (), ()
-        return am.account, am.mandate, am.mandate_exp_ts, am.mandate_verified, am.allowed_mccs_set, am.prohibited_tuple, ([r for r in m.policy_rules if r.agent_id in ("*", aid)] if m.policy_rules else ())
+        return am.account, am.mandate, am.mandate_exp_ts, am.mandate_verified, am.allowed_mccs_set, am.prohibited_tuple, ([cp for cp in m.compiled_policies if cp.rule.agent_id in ("*", aid)] if m.compiled_policies else ())
 def get_agent_and_mandate(aid: str, db_path: str | None = None): ag, m, *_ = get_agent_mandate_fast(aid, db_path); return ag, m
 
 def set_agent_status(aid: str, status: str, db_path: str | None = None) -> AgentAccount | None:
@@ -263,7 +287,7 @@ def list_virtual_cards(limit: int = 25, db_path: str | None = None) -> list[Virt
     slot = _get_slot(db_path)
     with slot.lock: _reap_expired_holds(slot); res = [_check_expiry(slot.conn, r["payload_json"]) for r in slot.conn.execute("SELECT payload_json FROM virtual_cards ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()]; _commit(slot); return res
 
-def mint_card_with_hold_atomic(cm: CartMandate, pm: PaymentMandate, card: VirtualCard, db_path: str | None = None, audit_info=None, now_ts: float | None = None, now_iso: str | None = None) -> tuple[bool, str]:
+def mint_card_with_hold_atomic(cm: CartMandate, pm: PaymentMandate, card: VirtualCard, db_path: str | None = None, audit_info=None, now_ts: float | None = None, now_iso: str | None = None, cm_json: str | None = None, pm_json: str | None = None, card_json: str | None = None) -> tuple[bool, str]:
     slot, nt, ts, amt_p = _get_slot(db_path), time.time() if now_ts is None else now_ts, now_iso or datetime.now(timezone.utc).isoformat(), int(round(card.exact_amount_inr * 100))
     with slot.lock:
         _reap_expired_holds(slot, now_iso=ts, now_ts=nt); mem = _ensure_mem(slot); am = mem.agents.get(card.agent_id)
@@ -271,8 +295,8 @@ def mint_card_with_hold_atomic(cm: CartMandate, pm: PaymentMandate, card: Virtua
         if (mem.vault_balance_paise - mem.vault_reserved_paise) < amt_p: return False, "RESERVATION_EXCEEDS_VAULT_FUNDS"
         c = slot.conn
         if not slot.in_batch: c.execute("BEGIN IMMEDIATE;")
-        c.executemany("INSERT OR REPLACE INTO mandates VALUES (?, ?, ?, ?, ?)", [(cm.cart_id, "CART", card.agent_id, cm.model_dump_json(), cm.issued_at), (pm.payment_mandate_id, "PAYMENT", card.agent_id, pm.model_dump_json(), pm.issued_at)])
-        c.execute("INSERT OR REPLACE INTO virtual_cards VALUES (?, ?, ?, ?, ?, ?)", (card.card_id, card.agent_id, card.model_dump_json(), card.status, card.created_at, card.expires_at))
+        c.executemany("INSERT OR REPLACE INTO mandates VALUES (?, ?, ?, ?, ?)", [(cm.cart_id, "CART", card.agent_id, cm_json or cm.model_dump_json(), cm.issued_at), (pm.payment_mandate_id, "PAYMENT", card.agent_id, pm_json or pm.model_dump_json(), pm.issued_at)])
+        c.execute("INSERT OR REPLACE INTO virtual_cards VALUES (?, ?, ?, ?, ?, ?)", (card.card_id, card.agent_id, card_json or card.model_dump_json(), card.status, card.created_at, card.expires_at))
         c.execute("INSERT INTO card_holds VALUES (?, ?, ?, ?, 'HELD', ?, ?, NULL)", (fast_id("hold"), card.card_id, card.agent_id, amt_p, card.created_at, card.expires_at))
         _insert_double_entry(c, f"hold_{card.card_id}", DEFAULT_VAULT_ID, f"hold:{card.card_id}", amt_p, ts)
         nh = mem.last_audit_hash
@@ -280,7 +304,8 @@ def mint_card_with_hold_atomic(cm: CartMandate, pm: PaymentMandate, card: Virtua
             nh = _audit_hash(mem.last_audit_hash, audit_info[0], card.agent_id, audit_info[1], audit_info[2], audit_info[3], ts)
             c.execute("INSERT INTO audit_events (event_id, trace_id, agent_id, event_type, decision, summary, metadata_json, prev_hash, event_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, '{}', ?, ?, ?)", (fast_id("evt"), audit_info[0], card.agent_id, audit_info[1], audit_info[2], audit_info[3], mem.last_audit_hash, nh, ts))
         _commit(slot); mem.vault_reserved_paise += amt_p; am.reserved_paise += amt_p; mem.last_audit_hash = nh
-        am.account = am.account.model_copy(update={"reserved_inr": round(am.reserved_paise / 100.0, 2)})
+        d = dict(am.account.__dict__); d["reserved_inr"] = round(am.reserved_paise / 100.0, 2)
+        am.account = _mk(AgentAccount, d, _FS[AgentAccount])
         if nt + get_settings().card_ttl_seconds < mem.next_expiry_ts: mem.next_expiry_ts = nt + get_settings().card_ttl_seconds
     return True, "HELD"
 
@@ -295,13 +320,24 @@ def void_card_hold_atomic(cid: str, db_path: str | None = None) -> tuple[bool, s
             raise ValueError(f"Virtual card '{cid}' not found")
         card = VirtualCard.model_validate_json(r["payload_json"]); h = c.execute("SELECT hold_id, amount_paise, status FROM card_holds WHERE card_id = ?", (cid,)).fetchone()
         if card.status != "ACTIVE" or not h or h["status"] != "HELD":
-            vr = round(int(c.execute("SELECT COALESCE(SUM(amount_paise), 0) FROM card_holds WHERE status = 'HELD'").fetchone()[0]) / 100.0, 2); _commit(slot)
+            vr = round(slot.mem.vault_reserved_paise / 100.0, 2) if slot.mem is not None else round(int(c.execute("SELECT COALESCE(SUM(amount_paise), 0) FROM card_holds WHERE status = 'HELD'").fetchone()[0]) / 100.0, 2); _commit(slot)
             return False, card.status, 0.0, vr, f"Card is {card.status} and cannot be voided.", card.agent_id
+        hp = int(h["amount_paise"])
         c.execute("UPDATE virtual_cards SET payload_json = ?, status = 'VOIDED' WHERE card_id = ?", (card.model_copy(update={"status": "VOIDED"}).model_dump_json(), cid))
         c.execute("UPDATE card_holds SET status = 'RELEASED', resolved_at = ? WHERE hold_id = ?", (ts, h["hold_id"]))
-        _insert_double_entry(c, f"void_{cid}", f"hold:{cid}", DEFAULT_VAULT_ID, int(h["amount_paise"]), ts)
-        vr, rel = round(int(c.execute("SELECT COALESCE(SUM(amount_paise), 0) FROM card_holds WHERE status = 'HELD'").fetchone()[0]) / 100.0, 2), round(int(h["amount_paise"]) / 100.0, 2)
-        _commit(slot); slot.mem = None
+        _insert_double_entry(c, f"void_{cid}", f"hold:{cid}", DEFAULT_VAULT_ID, hp, ts)
+        _commit(slot)
+        if slot.mem is not None:
+            slot.mem.vault_reserved_paise = max(0, slot.mem.vault_reserved_paise - hp)
+            am = slot.mem.agents.get(card.agent_id)
+            if am is not None:
+                am.reserved_paise = max(0, am.reserved_paise - hp)
+                d = dict(am.account.__dict__); d["reserved_inr"] = round(am.reserved_paise / 100.0, 2)
+                am.account = _mk(AgentAccount, d, _FS[AgentAccount])
+            vr = round(slot.mem.vault_reserved_paise / 100.0, 2)
+        else:
+            vr = round(int(c.execute("SELECT COALESCE(SUM(amount_paise), 0) FROM card_holds WHERE status = 'HELD'").fetchone()[0]) / 100.0, 2)
+        rel = round(hp / 100.0, 2)
     return True, "VOIDED", rel, vr, f"Voided card *{card.pan[-4:]} and released INR {rel:,.2f} hold.", card.agent_id
 
 def list_holds(limit: int = 50, status: str | None = None, db_path: str | None = None) -> list[HoldRecord]:
@@ -311,48 +347,64 @@ def list_holds(limit: int = 50, status: str | None = None, db_path: str | None =
         rows = slot.conn.execute("SELECT * FROM card_holds WHERE status = ? ORDER BY created_at DESC LIMIT ?", (status, limit)).fetchall() if status else slot.conn.execute("SELECT * FROM card_holds ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
         _commit(slot); return [HoldRecord(**dict(r)) for r in rows]
 
-def get_idempotent_evaluation(aid: str, key: str, db_path: str | None = None) -> str | None:
-    slot = _get_slot(db_path)
-    with slot.lock:
-        ent = _ensure_mem(slot).idempotency.get((aid, key))
-        return ent[1] if ent else None
-
 def get_idempotent_fast(aid: str, key: str, db_path: str | None = None):
     slot = _get_slot(db_path)
-    with slot.lock: return _ensure_mem(slot).idempotency.get((aid, key))
+    with slot.lock:
+        idem = _ensure_mem(slot).idempotency; k = (aid, key)
+        ent = idem.get(k)
+        if ent is not None:
+            idem.move_to_end(k); return ent
+        r = slot.conn.execute("SELECT response_json FROM idempotency_keys WHERE agent_id = ? AND idempotency_key = ?", k).fetchone()
+        if not r: return None
+        ent = (None, r["response_json"]); idem[k] = ent
+        if len(idem) > _IDEM_CACHE_MAX: idem.popitem(last=False)
+        return ent
+
+def get_idempotent_evaluation(aid: str, key: str, db_path: str | None = None) -> str | None:
+    ent = get_idempotent_fast(aid, key, db_path); return ent[1] if ent else None
 
 def save_idempotent_evaluation(aid: str, key: str, rj: str, db_path: str | None = None, obj=None) -> None:
     slot = _get_slot(db_path)
     with slot.lock:
         slot.conn.execute("INSERT OR IGNORE INTO idempotency_keys VALUES (?, ?, ?, ?)", (aid, key, rj, datetime.now(timezone.utc).isoformat())); _commit(slot)
-        if slot.mem is not None: slot.mem.idempotency.setdefault((aid, key), (obj, rj))
+        if slot.mem is not None:
+            idem = slot.mem.idempotency; k = (aid, key)
+            if k not in idem:
+                idem[k] = (obj, rj)
+                if len(idem) > _IDEM_CACHE_MAX: idem.popitem(last=False)
 
-def bulk_mint_holds_atomic(items: list[tuple[CartMandate, PaymentMandate, VirtualCard, tuple[str, str, str, str]]], db_path: str | None = None, now_ts: float | None = None, now_iso: str | None = None) -> list[tuple[bool, str]]:
+def bulk_mint_holds_atomic(items: list[tuple], db_path: str | None = None, now_ts: float | None = None, now_iso: str | None = None) -> list[tuple[bool, str]]:
     """Persist N minted cards + holds + double-entry ledger + hash-chained audits in 5 bulk executemany() calls + 1 COMMIT."""
     if not items: return []
     slot, nt, ts = _get_slot(db_path), time.time() if now_ts is None else now_ts, now_iso or datetime.now(timezone.utc).isoformat()
     ttl = get_settings().card_ttl_seconds
     with slot.lock:
         _reap_expired_holds(slot, now_iso=ts, now_ts=nt); mem = _ensure_mem(slot)
-        m_rows, c_rows, h_rows, l_rows, a_rows, out = [], [], [], [], [], []
+        m_rows, c_rows, h_rows, l_rows, a_rows, out, touched = [], [], [], [], [], [], set()
         nh = mem.last_audit_hash
-        for cm, pm, card, ainfo in items:
+        for it in items:
+            cm, pm, card, ainfo = it[0], it[1], it[2], it[3]
+            cm_j = it[4] if len(it) > 4 else cm.model_dump_json()
+            pm_j = it[5] if len(it) > 5 else pm.model_dump_json()
+            cd_j = it[6] if len(it) > 6 else card.model_dump_json()
             amt_p = int(round(card.exact_amount_inr * 100)); am = mem.agents.get(card.agent_id)
             if not am or am.account.status != "ACTIVE" or (am.account.daily_limit_inr - am.account.spent_today_inr - am.reserved_paise / 100.0) + 1e-6 < card.exact_amount_inr:
                 out.append((False, "RESERVATION_EXCEEDS_DAILY_LIMIT")); continue
             if (mem.vault_balance_paise - mem.vault_reserved_paise) < amt_p:
                 out.append((False, "RESERVATION_EXCEEDS_VAULT_FUNDS")); continue
-            mem.vault_reserved_paise += amt_p; am.reserved_paise += amt_p
-            am.account = am.account.model_copy(update={"reserved_inr": round(am.reserved_paise / 100.0, 2)})
-            m_rows.append((cm.cart_id, "CART", card.agent_id, cm.model_dump_json(), cm.issued_at))
-            m_rows.append((pm.payment_mandate_id, "PAYMENT", card.agent_id, pm.model_dump_json(), pm.issued_at))
-            c_rows.append((card.card_id, card.agent_id, card.model_dump_json(), card.status, card.created_at, card.expires_at))
+            mem.vault_reserved_paise += amt_p; am.reserved_paise += amt_p; touched.add(am)
+            m_rows.append((cm.cart_id, "CART", card.agent_id, cm_j, cm.issued_at))
+            m_rows.append((pm.payment_mandate_id, "PAYMENT", card.agent_id, pm_j, pm.issued_at))
+            c_rows.append((card.card_id, card.agent_id, cd_j, card.status, card.created_at, card.expires_at))
             h_rows.append((fast_id("hold"), card.card_id, card.agent_id, amt_p, "HELD", card.created_at, card.expires_at, None))
             l_rows.append((fast_id("le"), f"hold_{card.card_id}", DEFAULT_VAULT_ID, "DEBIT", amt_p, ts))
             l_rows.append((fast_id("le"), f"hold_{card.card_id}", f"hold:{card.card_id}", "CREDIT", amt_p, ts))
             prev = nh; nh = _audit_hash(prev, ainfo[0], card.agent_id, ainfo[1], ainfo[2], ainfo[3], ts)
             a_rows.append((fast_id("evt"), ainfo[0], card.agent_id, ainfo[1], ainfo[2], ainfo[3], "{}", prev, nh, ts))
             out.append((True, "HELD"))
+        for am in touched:
+            d = dict(am.account.__dict__); d["reserved_inr"] = round(am.reserved_paise / 100.0, 2)
+            am.account = _mk(AgentAccount, d, _FS[AgentAccount])
         if m_rows:
             c = slot.conn
             if not slot.in_batch: c.execute("BEGIN IMMEDIATE;")
@@ -364,6 +416,19 @@ def bulk_mint_holds_atomic(items: list[tuple[CartMandate, PaymentMandate, Virtua
             _commit(slot); mem.last_audit_hash = nh
             if nt + ttl < mem.next_expiry_ts: mem.next_expiry_ts = nt + ttl
     return out
+
+def bulk_record_audit_events(events: list[tuple[str, str, str, str, str]], db_path: str | None = None, now_iso: str | None = None) -> None:
+    if not events: return
+    slot, ts = _get_slot(db_path), now_iso or datetime.now(timezone.utc).isoformat()
+    with slot.lock:
+        mem, c = _ensure_mem(slot), slot.conn
+        nh = mem.last_audit_hash; rows = []
+        for tid, aid, et, dec, summ in events:
+            prev = nh; nh = _audit_hash(prev, tid, aid, et, dec, summ, ts)
+            rows.append((fast_id("evt"), tid, aid, et, dec, summ, "{}", prev, nh, ts))
+        if not slot.in_batch: c.execute("BEGIN IMMEDIATE;")
+        c.executemany("INSERT INTO audit_events (event_id, trace_id, agent_id, event_type, decision, summary, metadata_json, prev_hash, event_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+        _commit(slot); mem.last_audit_hash = nh
 
 def settle_card_atomic(card: VirtualCard, amt_inr: float, db_path: str | None = None) -> tuple[bool, str, MasterVault | None]:
     slot, ts, amt = _get_slot(db_path), datetime.now(timezone.utc).isoformat(), round(float(amt_inr), 2)
@@ -380,13 +445,25 @@ def settle_card_atomic(card: VirtualCard, amt_inr: float, db_path: str | None = 
             return False, "INSUFFICIENT_VAULT_FUNDS", None
         c.execute("UPDATE agent_accounts SET spent_today_inr = ROUND(spent_today_inr + ?, 2) WHERE agent_id = ?", (amt, card.agent_id))
         c.execute("INSERT INTO transactions VALUES (?, ?, ?, ?, ?, ?, ?)", (tx_id, card.card_id, card.agent_id, card.merchant_name, card.merchant_mcc, amt, ts))
+        hp = 0
         if hold:
             hp = int(hold["amount_paise"]); c.execute("UPDATE card_holds SET status = 'CAPTURED', resolved_at = ? WHERE card_id = ? AND status = 'HELD'", (ts, card.card_id))
             _insert_double_entry(c, tx_id, f"hold:{card.card_id}", m_acc, min(paise, hp), ts)
             if paise > hp: _insert_double_entry(c, tx_id, DEFAULT_VAULT_ID, m_acc, paise - hp, ts)
             elif paise < hp: _insert_double_entry(c, tx_id, f"hold:{card.card_id}", DEFAULT_VAULT_ID, hp - paise, ts)
         else: _insert_double_entry(c, tx_id, DEFAULT_VAULT_ID, m_acc, paise, ts)
-        _commit(slot); slot.mem = None
+        _commit(slot)
+        if slot.mem is not None:
+            mem = slot.mem; mem.vault_balance_paise -= paise
+            if hold: mem.vault_reserved_paise = max(0, mem.vault_reserved_paise - hp)
+            am = mem.agents.get(card.agent_id)
+            if am is not None:
+                if hold: am.reserved_paise = max(0, am.reserved_paise - hp)
+                d = dict(am.account.__dict__)
+                d["spent_today_inr"] = round(am.account.spent_today_inr + amt, 2)
+                d["reserved_inr"] = round(am.reserved_paise / 100.0, 2)
+                am.account = _mk(AgentAccount, d, _FS[AgentAccount])
+            return True, "SETTLED", _mk(MasterVault, {"vault_id": DEFAULT_VAULT_ID, "name": DEFAULT_VAULT_NAME, "balance_inr": round(mem.vault_balance_paise / 100.0, 2), "reserved_inr": round(mem.vault_reserved_paise / 100.0, 2), "currency": "INR"}, _FS[MasterVault])
     return True, "SETTLED", get_vault(db_path)
 
 def list_ledger_entries(limit: int = 100, db_path: str | None = None) -> dict:
@@ -400,18 +477,30 @@ def get_passkey_challenge(cid: str, db_path: str | None = None) -> PasskeyChalle
 def list_passkeys(db_path: str | None = None) -> list[PasskeyChallenge]: return [PasskeyChallenge.model_validate_json(r["payload_json"]) for r in _all("SELECT payload_json FROM passkey_challenges ORDER BY created_at DESC LIMIT 20", db_path=db_path)]
 
 def record_and_check_velocity(aid: str, merch: str, amt_inr: float, db_path: str | None = None, now_ts: float | None = None) -> tuple[int, int, float, int, float]:
-    slot, nt, m, amt = _get_slot(db_path), time.time() if now_ts is None else now_ts, merch.strip().lower(), round(float(amt_inr), 2)
+    slot, nt, m, amt_p = _get_slot(db_path), time.time() if now_ts is None else now_ts, merch.strip().lower(), int(round(float(amt_inr) * 100))
     cut60, cut300 = nt - 60.0, nt - 300.0
     with slot.lock:
-        q = _ensure_mem(slot).velocity.setdefault(aid, deque())
-        while q and q[0][0] < cut300: q.popleft()
-        q.append((nt, m, amt)); dup = mc = ac = 0; ms = asum = 0.0
-        for ti, mi, ai in q:
-            ac += 1; asum += ai
-            if mi == m:
-                mc += 1; ms += ai
-                if ai == amt and ti >= cut60: dup += 1
-        return dup, mc, round(ms, 2), ac, round(asum, 2)
+        vel = _ensure_mem(slot).velocity
+        vs = vel.get(aid)
+        if vs is None: vs = vel[aid] = _VelocityState()
+        q300, q60, mc, mp, d60 = vs.q300, vs.q60, vs.merch_count, vs.merch_paise, vs.dup60
+        while q300 and q300[0][0] < cut300:
+            _, mi, ap = q300.popleft()
+            vs.total_count -= 1; vs.total_paise -= ap
+            nc = mc[mi] - 1
+            if nc: mc[mi] = nc; mp[mi] -= ap
+            else: del mc[mi], mp[mi]
+        while q60 and q60[0][0] < cut60:
+            _, mi, ap = q60.popleft()
+            dk = (mi, ap); nd = d60[dk] - 1
+            if nd: d60[dk] = nd
+            else: del d60[dk]
+        q300.append((nt, m, amt_p)); q60.append((nt, m, amt_p))
+        vs.total_count += 1; vs.total_paise += amt_p
+        m_cnt = mc.get(m, 0) + 1; mc[m] = m_cnt
+        m_pai = mp.get(m, 0) + amt_p; mp[m] = m_pai
+        dk = (m, amt_p); dup = d60.get(dk, 0) + 1; d60[dk] = dup
+        return dup, m_cnt, round(m_pai / 100.0, 2), vs.total_count, round(vs.total_paise / 100.0, 2)
 def record_spend_attempt_for_loop_check(aid: str, merch: str, amt_inr: float, db_path: str | None = None) -> int: return record_and_check_velocity(aid, merch, amt_inr, db_path)[0]
 
 def record_audit_event(tid: str, aid: str, et: str, dec: str, summ: str, metadata: dict | None = None, db_path: str | None = None, now_iso: str | None = None) -> AuditEvent:
@@ -426,10 +515,13 @@ def record_audit_event(tid: str, aid: str, et: str, dec: str, summ: str, metadat
     return ev
 
 def verify_audit_log_chain(db_path: str | None = None) -> dict:
-    rows = _all("SELECT event_id, trace_id, agent_id, event_type, decision, summary, prev_hash, event_hash, created_at FROM audit_events ORDER BY seq_id ASC", db_path=db_path); exp = _GENESIS_HASH
+    rows = _all("SELECT event_id, trace_id, agent_id, event_type, decision, summary, prev_hash, event_hash, created_at FROM audit_events ORDER BY seq_id ASC", db_path=db_path)
+    exp, sha = _GENESIS_HASH, hashlib.sha256
     for r in rows:
-        if r["prev_hash"] != exp or _audit_hash(r["prev_hash"], r["trace_id"], r["agent_id"], r["event_type"], r["decision"], r["summary"], r["created_at"]) != r["event_hash"]: return {"valid": False, "checked_events": len(rows), "broken_event_id": r["event_id"]}
-        exp = r["event_hash"]
+        ph = r[6]
+        if ph != exp or sha(f"{ph}|{r[1]}|{r[2]}|{r[3]}|{r[4]}|{r[5]}|{r[8]}".encode()).hexdigest() != r[7]:
+            return {"valid": False, "checked_events": len(rows), "broken_event_id": r[0]}
+        exp = r[7]
     return {"valid": True, "checked_events": len(rows), "broken_event_id": None}
 def list_audit_events(limit: int = 40, db_path: str | None = None) -> list[AuditEvent]: return [AuditEvent.model_construct(event_id=r["event_id"], trace_id=r["trace_id"], agent_id=r["agent_id"], event_type=r["event_type"], decision=r["decision"], summary=r["summary"], metadata=json.loads(r["metadata_json"]), created_at=r["created_at"]) for r in _all("SELECT * FROM audit_events ORDER BY seq_id DESC LIMIT ?", (limit,), db_path)]
 
@@ -465,19 +557,24 @@ def refund_settled_card_atomic(cid: str, amt_inr: float, reason: str = "merchant
         c.execute("UPDATE master_vault SET balance_inr = ROUND(balance_inr + ?, 2) WHERE vault_id = ?", (ref_amt, DEFAULT_VAULT_ID))
         c.execute("UPDATE agent_accounts SET spent_today_inr = MAX(0.0, ROUND(spent_today_inr - ?, 2)) WHERE agent_id = ?", (ref_amt, tx["agent_id"]))
         _insert_double_entry(c, rid, f"merchant:{tx['merchant_name'].strip().lower()}", DEFAULT_VAULT_ID, ref_p, ts)
-        nb = round(float(c.execute("SELECT balance_inr FROM master_vault WHERE vault_id = ?", (DEFAULT_VAULT_ID,)).fetchone()[0]), 2); _commit(slot); slot.mem = None
+        nb = round(float(c.execute("SELECT balance_inr FROM master_vault WHERE vault_id = ?", (DEFAULT_VAULT_ID,)).fetchone()[0]), 2); _commit(slot)
+        if slot.mem is not None:
+            slot.mem.vault_balance_paise += ref_p
+            am = slot.mem.agents.get(tx["agent_id"])
+            if am is not None:
+                d = dict(am.account.__dict__); d["spent_today_inr"] = max(0.0, round(am.account.spent_today_inr - ref_amt, 2))
+                am.account = _mk(AgentAccount, d, _FS[AgentAccount])
     return True, rid, ref_amt, round((pp + ref_p) / 100.0, 2), nb, f"Refunded INR {ref_amt:,.2f} to vault.", tx["agent_id"]
 
 def reconcile_vault_and_ledger(db_path: str | None = None) -> dict:
     slot = _get_slot(db_path)
     with slot.lock:
         _reap_expired_holds(slot); c = slot.conn
-        tot = c.execute("SELECT COALESCE(SUM(CASE WHEN direction='DEBIT' THEN amount_paise ELSE 0 END),0) AS d, COALESCE(SUM(CASE WHEN direction='CREDIT' THEN amount_paise ELSE 0 END),0) AS c FROM ledger_entries").fetchone()
-        vf = int(c.execute("SELECT COALESCE(SUM(CASE WHEN direction='CREDIT' THEN amount_paise ELSE -amount_paise END),0) FROM ledger_entries WHERE account_id = ?", (DEFAULT_VAULT_ID,)).fetchone()[0])
-        ep = int(c.execute("SELECT COALESCE(SUM(CASE WHEN direction='CREDIT' THEN amount_paise ELSE -amount_paise END),0) FROM ledger_entries WHERE account_id LIKE 'hold:%'").fetchone()[0])
+        le = c.execute("SELECT COALESCE(SUM(CASE WHEN direction='DEBIT' THEN amount_paise ELSE 0 END),0), COALESCE(SUM(CASE WHEN direction='CREDIT' THEN amount_paise ELSE 0 END),0), COALESCE(SUM(CASE WHEN account_id=? THEN (CASE WHEN direction='CREDIT' THEN amount_paise ELSE -amount_paise END) ELSE 0 END),0), COALESCE(SUM(CASE WHEN account_id LIKE 'hold:%' THEN (CASE WHEN direction='CREDIT' THEN amount_paise ELSE -amount_paise END) ELSE 0 END),0) FROM ledger_entries", (DEFAULT_VAULT_ID,)).fetchone()
         hp = int(c.execute("SELECT COALESCE(SUM(amount_paise), 0) FROM card_holds WHERE status = 'HELD'").fetchone()[0])
         vb = float(c.execute("SELECT balance_inr FROM master_vault WHERE vault_id = ?", (DEFAULT_VAULT_ID,)).fetchone()[0])
-    dp, cp, exp_a, act_a = int(tot["d"]), int(tot["c"]), int(round(DEFAULT_VAULT_BALANCE * 100)) + vf, int(round(vb * 100)) - hp
+    dp, cp, vf, ep = int(le[0]), int(le[1]), int(le[2]), int(le[3])
+    exp_a, act_a = int(round(DEFAULT_VAULT_BALANCE * 100)) + vf, int(round(vb * 100)) - hp
     bal = dp == cp
     return {"reconciled": bal and exp_a == act_a and ep == hp, "double_entry_balanced": bal, "total_debits_paise": dp, "total_credits_paise": cp, "expected_available_vault_paise": exp_a, "actual_available_vault_paise": act_a, "vault_variance_paise": act_a - exp_a, "escrow_ledger_paise": ep, "active_holds_paise": hp, "escrow_variance_paise": ep - hp}
 

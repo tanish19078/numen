@@ -3,20 +3,23 @@
 > Pre-authorization causal firewall, two-phase double-entry hold ledger, multi-rail scoped execution (`CARD_JIT`, `X402_USDC` EIP-3009, `UPI_INTENT`), and 3-way reconciliation compacted into 5 Python modules + an ISO C11 accelerator.
 
 ## Architecture & Footprint
-- `backend/app/core.py` — Cached settings, Pydantic schemas + `_mk` zero-overhead slot constructor, buffered CSPRNG, `KeyRegistry` + AES-256-GCM keystore, chunked multi-core GIL-free `batch_sign_ed25519`, Ed25519 AP2 chains, decision receipts, Luhn/Stripe Issuing & Ethereum Keccak-256 EIP-712/EIP-3009 x402 USDC.
-- `backend/app/ledger.py` — Exclusive SQLite WAL pool (`_DBSlot`), authoritative RAM mirror (`_MemState`) with zero-parse `(obj, raw_json)` idempotency cache, 300s RAM velocity ring, 15 tables, two-phase `card_holds`, 5-statement bulk `executemany` group-commit batching, partial capture & refunds, 3-way reconciliation & compliance proofs.
-- `backend/app/firewall.py` — C11-accelerated quorum (`Budget`, `Anti-Structuring`, `PolicyEngine`, `CaMeL`, `AttriGuard`, `FinePrint`), 3-stage parallel Ed25519 batch engine, Gemini Flash/Pro router, HMAC approval webhooks, telemetry & C11 240-case benchmark.
-- `backend/app/main.py` — Async Rust-JSON FastAPI REST with zero-serialize RAM idempotency short-circuit, Admin RBAC, rate limiter, SSE (`/api/stream`), MCP (`/mcp`), A2A (`/a2a`), Prometheus (`/metrics`) & Stripe JIT (`/api/webhooks/stripe-issuing`).
+- `backend/app/core.py` — Cached settings & HMAC keys, Pydantic schemas + zero-alloc `_mk` slot constructor, buffered CSPRNG, `KeyRegistry` + AES-256-GCM keystore, chunked multi-core GIL-free `batch_sign_ed25519`, direct canonical/card JSON builders, Ed25519 AP2 chains, decision receipts, Luhn/Stripe Issuing & C11-accelerated Ethereum Keccak-256 EIP-712/EIP-3009 x402 USDC.
+- `backend/app/ledger.py` — Exclusive SQLite WAL pool (`_DBSlot`), in-place authoritative RAM mirror (`_MemState`), bounded 4,096-entry LRU idempotency cache, strictly `O(1)` sliding-window velocity engine, pre-compiled policy rules, 15 indexed tables, two-phase `card_holds`, 5-statement bulk `executemany` group-commit batching, single-pass 3-way reconciliation & compliance proofs.
+- `backend/app/firewall.py` — Single-pass C11-accelerated quorum (`Budget`, `Anti-Structuring`, `PolicyEngine`, `CaMeL`, `AttriGuard`, `FinePrint`), 3-stage parallel Ed25519 mint & blocked-storm batch engine, Gemini Flash/Pro router, HMAC approval webhooks, telemetry & C11 240-case benchmark.
+- `backend/app/main.py` — Async Rust-JSON FastAPI REST (`TypeAdapter.dump_json` + zero-serialize RAM idempotency short-circuit), Admin RBAC, rate limiter, SSE (`/api/stream`), MCP (`/mcp`), A2A (`/a2a`), Prometheus (`/metrics`) & Stripe JIT (`/api/webhooks/stripe-issuing`).
 - `backend/app/client.py` — Python SDK (`NumenClient`, `@guard_spend`), OpenAI tool export, stdio MCP server (`numen-mcp`) & CLI (`numen`).
-- `backend/app/_numen_native.c` — Optional ISO C11 CPython accelerator (`luhn`, bounded Levenshtein, single-pass firewall scanner, `detect_spoof_c`, `run_bench240_c`) with pure-Python fallback.
+- `backend/app/_numen_native.c` — Optional ISO C11 CPython accelerator (`luhn`, `mint_pan_cvv_c`, `keccak256_c`, bounded Levenshtein, single-pass firewall scanner, `detect_spoof_c`, `run_bench240_c`) with pure-Python fallback.
 - `docs/ARCHITECTURE.md` — Full 6-layer specification, accounting invariants & threat model.
 
 ## Benchmarks (Observed)
-- **End-to-End Sync WAL Eval (200x):** `0.360 ms/eval` (`2,781 req/s`)
-- **Multi-Core Parallel Group-Commit Batch (1,000x, 3,000 Ed25519 sigs + WAL):** `0.1247 ms/eval` (`124.7 µs`, `8,022 req/s`) · **HTTP `/api/spend/batch` (500x):** `0.343 ms/eval` (`2,920 req/s`)
-- **Zero-Parse RAM Idempotent Cache Hits (10,000x):** `0.35 µs/eval` (`2,851,115 req/s`)
-- **C11 240-Case Adversarial Firewall Suite (100x = 24,000 checks):** `0.0358 ms/suite` (`6,711,785 checks/s`, `p95 = 0.0005 ms`, 100% block rate, 0 FP)
-- **Test Suite:** `24/24` tests passing in `1.57s` (core 6 layers, SDK/MCP/CLI, RBAC/keystore, Keccak/EIP-3009/Stripe, red-team evasion, 12-thread races & 500-op ledger fuzz).
+- **C11 240-Case Adversarial Firewall Suite (100x = 24,000 checks):** `0.0275 ms/suite` (`8,717,762 checks/s`, 100% block rate, 0 FP)
+- **Zero-Parse Bounded-LRU Idempotent Cache Hits (10,000x):** `0.44 µs/eval` (`2,294,736 req/s`)
+- **C11 Ethereum Keccak-256 (10,000x):** `0.37 µs/hash` (`2,679,457 hashes/s`) · **X402_USDC EIP-3009 Sign (50x):** `0.494 ms/sig` (`2,022 sigs/s`, **16.7× faster**)
+- **O(1) Sliding-Window Velocity Check (10,000x):** `1.88 µs/call` (`530,895 calls/s`)
+- **Atomic Card Settlement (100x on 1k-card DB):** `0.135 ms/settle` (`7,400 settles/s`, **12.0× faster**)
+- **Multi-Core Parallel Group-Commit Batch (1,000x, 3,000 Ed25519 sigs + WAL):** `153.5 µs/eval` (`6,516 req/s`, peak RAM `-32%` to `10.8 MB`) · **HTTP `/api/spend/batch` Storm (500x):** `0.346 ms/req` (`2,889 req/s`)
+- **Single-Pass 3-Way Reconciliation (1k holds):** `0.53 ms` · **Audit Hash-Chain Verify (1k+ events):** `3.61 ms`
+- **Test Suite:** `24/24` tests passing (core 6 layers, SDK/MCP/CLI, RBAC/keystore, Keccak/EIP-3009/Stripe, red-team evasion, 12-thread races & 500-op ledger fuzz).
 
 ## Quickstart
 ```powershell

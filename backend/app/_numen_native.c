@@ -205,10 +205,110 @@ static PyObject *py_run_bench240_c(PyObject *self, PyObject *Py_UNUSED(ignored))
     return Py_BuildValue("(iiiidd)", inj, fp, sp, lfp, lats[li / 2], lats[(int)(0.95 * (li - 1))]);
 }
 
+static const uint64_t K_RC[24] = {
+    0x0000000000000001ULL, 0x0000000000008082ULL, 0x800000000000808aULL, 0x8000000080008000ULL,
+    0x000000000000808bULL, 0x0000000080000001ULL, 0x8000000080008081ULL, 0x8000000000008009ULL,
+    0x000000000000008aULL, 0x0000000000000088ULL, 0x0000000080008009ULL, 0x000000008000000aULL,
+    0x000000008000808bULL, 0x800000000000008bULL, 0x8000000000008089ULL, 0x8000000000008003ULL,
+    0x8000000000008002ULL, 0x8000000000000080ULL, 0x000000000000800aULL, 0x800000008000000aULL,
+    0x8000000080008081ULL, 0x8000000000008080ULL, 0x0000000080000001ULL, 0x8000000080008008ULL
+};
+static const int K_ROT[5][5] = {
+    {0, 36, 3, 41, 18}, {1, 44, 10, 45, 2}, {62, 6, 43, 15, 61}, {28, 55, 25, 21, 56}, {27, 20, 39, 8, 14}
+};
+static inline uint64_t rotl64(uint64_t x, int n) { return n ? ((x << n) | (x >> (64 - n))) : x; }
+
+static void keccak_f1600(uint64_t st[25]) {
+    uint64_t c[5], d[5], b[25];
+    for (int r = 0; r < 24; ++r) {
+        for (int x = 0; x < 5; ++x) c[x] = st[x] ^ st[x + 5] ^ st[x + 10] ^ st[x + 15] ^ st[x + 20];
+        for (int x = 0; x < 5; ++x) d[x] = c[(x + 4) % 5] ^ rotl64(c[(x + 1) % 5], 1);
+        for (int x = 0; x < 5; ++x)
+            for (int y = 0; y < 5; ++y) st[x + 5 * y] ^= d[x];
+        for (int x = 0; x < 5; ++x)
+            for (int y = 0; y < 5; ++y) b[y + 5 * ((2 * x + 3 * y) % 5)] = rotl64(st[x + 5 * y], K_ROT[x][y]);
+        for (int x = 0; x < 5; ++x)
+            for (int y = 0; y < 5; ++y) st[x + 5 * y] = b[x + 5 * y] ^ ((~b[((x + 1) % 5) + 5 * y]) & b[((x + 2) % 5) + 5 * y]);
+        st[0] ^= K_RC[r];
+    }
+}
+
+static PyObject *py_keccak256_c(PyObject *self, PyObject *arg) {
+    (void)self;
+    Py_buffer view;
+    if (PyObject_GetBuffer(arg, &view, PyBUF_SIMPLE) < 0) return NULL;
+    const uint8_t *data = (const uint8_t *)view.buf;
+    size_t len = (size_t)view.len;
+    uint64_t st[25]; memset(st, 0, sizeof(st));
+    size_t off = 0;
+    while (len - off >= 136) {
+        for (int i = 0; i < 17; ++i) {
+            uint64_t v = 0; memcpy(&v, data + off + (size_t)i * 8, 8);
+            st[i] ^= v;
+        }
+        keccak_f1600(st);
+        off += 136;
+    }
+    uint8_t blk[136]; memset(blk, 0, sizeof(blk));
+    size_t rem = len - off;
+    if (rem > 0) memcpy(blk, data + off, rem);
+    blk[rem] = 0x01;
+    blk[135] |= 0x80;
+    for (int i = 0; i < 17; ++i) {
+        uint64_t v = 0; memcpy(&v, blk + (size_t)i * 8, 8);
+        st[i] ^= v;
+    }
+    keccak_f1600(st);
+    PyBuffer_Release(&view);
+    uint8_t out[32]; memcpy(out, st, 32);
+    return PyBytes_FromStringAndSize((const char *)out, 32);
+}
+
+static PyObject *py_mint_pan_cvv_c(PyObject *self, PyObject *args) {
+    (void)self;
+    const char *prefix; Py_ssize_t plen;
+    const char *rbuf; Py_ssize_t rlen;
+    if (!PyArg_ParseTuple(args, "s#y#", &prefix, &plen, &rbuf, &rlen)) return NULL;
+    if (plen <= 0 || plen >= 15 || rlen < 7) { PyErr_SetString(PyExc_ValueError, "Invalid prefix or entropy"); return NULL; }
+    const uint8_t *r = (const uint8_t *)rbuf;
+    uint64_t val = ((uint64_t)r[0] << 32) | ((uint64_t)r[1] << 24) | ((uint64_t)r[2] << 16) | ((uint64_t)r[3] << 8) | (uint64_t)r[4];
+    int need = 15 - (int)plen;
+    char pan[17]; memcpy(pan, prefix, (size_t)plen);
+    for (int i = 14; i >= (int)plen; --i) { pan[i] = (char)('0' + (val % 10)); val /= 10; }
+    int sum = 0;
+    for (int i = 0; i < 15; ++i) sum += ((i & 1) == 0) ? LUHN_DBL[pan[14 - i] - '0'] : (pan[14 - i] - '0');
+    pan[15] = (char)('0' + ((10 - (sum % 10)) % 10));
+    pan[16] = '\0';
+    (void)need;
+    /* Masked: "XXXX \xe2\x80\xa2\xe2\x80\xa2\xe2\x80\xa2\xe2\x80\xa2 \xe2\x80\xa2\xe2\x80\xa2\xe2\x80\xa2\xe2\x80\xa2 YYYY" (35 UTF-8 bytes) */
+    char masked[36];
+    memcpy(masked, pan, 4);
+    memcpy(masked + 4, " \xe2\x80\xa2\xe2\x80\xa2\xe2\x80\xa2\xe2\x80\xa2 \xe2\x80\xa2\xe2\x80\xa2\xe2\x80\xa2\xe2\x80\xa2 ", 27);
+    memcpy(masked + 31, pan + 12, 4);
+    masked[35] = '\0';
+    unsigned int cvv_n = ((((unsigned int)r[5] << 8) | (unsigned int)r[6]) % 900U) + 100U;
+    char cvv[4];
+    cvv[0] = (char)('0' + (cvv_n / 100U));
+    cvv[1] = (char)('0' + ((cvv_n / 10U) % 10U));
+    cvv[2] = (char)('0' + (cvv_n % 10U));
+    cvv[3] = '\0';
+    PyObject *p_pan = PyUnicode_FromStringAndSize(pan, 16);
+    PyObject *p_msk = PyUnicode_DecodeUTF8(masked, 35, NULL);
+    PyObject *p_cvv = PyUnicode_FromStringAndSize(cvv, 3);
+    if (!p_pan || !p_msk || !p_cvv) { Py_XDECREF(p_pan); Py_XDECREF(p_msk); Py_XDECREF(p_cvv); return NULL; }
+    PyObject *tup = PyTuple_New(3);
+    if (!tup) { Py_DECREF(p_pan); Py_DECREF(p_msk); Py_DECREF(p_cvv); return NULL; }
+    PyTuple_SET_ITEM(tup, 0, p_pan);
+    PyTuple_SET_ITEM(tup, 1, p_msk);
+    PyTuple_SET_ITEM(tup, 2, p_cvv);
+    return tup;
+}
+
 static PyMethodDef M[] = {
     {"luhn_check", py_luhn_check, METH_O, ""}, {"luhn_complete", py_luhn_complete, METH_O, ""},
     {"levenshtein_bounded", py_levenshtein_bounded, METH_VARARGS, ""}, {"scan_firewall_fast", py_scan_firewall_fast, METH_VARARGS, ""},
     {"detect_spoof_c", py_detect_spoof_c, METH_O, ""}, {"run_bench240_c", py_run_bench240_c, METH_NOARGS, ""},
+    {"keccak256_c", py_keccak256_c, METH_O, ""}, {"mint_pan_cvv_c", py_mint_pan_cvv_c, METH_VARARGS, ""},
     {NULL, NULL, 0, NULL}
 };
 static struct PyModuleDef Mod = {PyModuleDef_HEAD_INIT, "_numen_native", NULL, -1, M, NULL, NULL, NULL, NULL};
